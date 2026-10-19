@@ -70,6 +70,27 @@ class CEXIODataFeed:
 
         return await asyncio.wait_for(receive_subscription(), timeout=20)
 
+    async def _wait_for_trade_history(
+        self, connection: ClientConnection, oid: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        async def receive_history() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            pending: list[dict[str, Any]] = []
+            while True:
+                message = await self._receive_json(connection)
+                if message.get("oid") == oid:
+                    if message.get("ok") != "ok":
+                        raise RuntimeError(
+                            f"CEX.IO rejected trade-history request: "
+                            f"{message.get('error', message.get('data'))}"
+                        )
+                    return message, pending
+                if message.get("e") in ("tradeHistorySnapshot", "tradeUpdate"):
+                    pending.append(message)
+                elif message.get("e") in ("error", "error_response"):
+                    raise RuntimeError(f"CEX.IO API error: {message}")
+
+        return await asyncio.wait_for(receive_history(), timeout=20)
+
     @staticmethod
     def _parse_trade(raw: dict[str, Any], is_snapshot: bool = False) -> MarketTrade:
         price = float(raw["price"])
@@ -82,6 +103,18 @@ class CEXIODataFeed:
         if not math.isfinite(price) or price <= 0 or timestamp_ms < 0 or not trade_id:
             raise ValueError("Invalid trade price, timestamp, or identifier")
         return MarketTrade(price=price, timestamp_ms=timestamp_ms, trade_id=trade_id, is_snapshot=is_snapshot)
+
+    def _parse_history_trades(self, trades: Any) -> list[MarketTrade]:
+        if not isinstance(trades, list):
+            raise RuntimeError("CEX.IO trade history returned malformed trade data")
+        parsed: list[MarketTrade] = []
+        for item in trades:
+            try:
+                parsed.append(self._parse_trade(item, is_snapshot=True))
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                self.logger.warning("Ignoring invalid trade in history: %s", exc)
+        parsed.sort(key=lambda trade: (trade.timestamp_ms, trade.trade_id))
+        return parsed
 
     async def _connected_stream(self) -> AsyncIterator[MarketTrade]:
         async with websockets.connect(
@@ -144,16 +177,11 @@ class CEXIODataFeed:
                         return
                     if event == "tradeHistorySnapshot":
                         trades = data.get("trades", [])
-                        if not isinstance(trades, list):
-                            self.logger.warning("Ignoring malformed trade-history snapshot.")
+                        try:
+                            parsed = self._parse_history_trades(trades)
+                        except RuntimeError as exc:
+                            self.logger.warning("%s.", exc)
                             return
-                        parsed: list[MarketTrade] = []
-                        for item in trades:
-                            try:
-                                parsed.append(self._parse_trade(item, is_snapshot=True))
-                            except (KeyError, TypeError, ValueError, OverflowError) as exc:
-                                self.logger.warning("Ignoring invalid trade in snapshot: %s", exc)
-                        parsed.sort(key=lambda trade: (trade.timestamp_ms, trade.trade_id))
                         for trade in parsed:
                             yield trade
                     elif event == "tradeUpdate":
@@ -165,6 +193,30 @@ class CEXIODataFeed:
                 for message in pending:
                     async for trade in emit_message(message):
                         yield trade
+
+                history_oid = f"{uuid.uuid4().hex}_get_trade_history"
+                await connection.send(json.dumps({
+                    "e": "get_trade_history",
+                    "oid": history_oid,
+                    "data": {"pair": self.config.pair},
+                }))
+                history_response, history_pending = await self._wait_for_trade_history(
+                    connection, history_oid
+                )
+                history_data = history_response.get("data")
+                if not isinstance(history_data, dict):
+                    raise RuntimeError("CEX.IO get_trade_history returned malformed response data")
+                history_trades = self._parse_history_trades(history_data.get("trades"))
+                self.logger.info(
+                    "CEX.IO returned %d public history trades; seeding indicator history.",
+                    len(history_trades),
+                )
+                for trade in history_trades:
+                    yield trade
+                for message in history_pending:
+                    async for trade in emit_message(message):
+                        yield trade
+
                 async for raw_message in connection:
                     try:
                         message = json.loads(raw_message)

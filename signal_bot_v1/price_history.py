@@ -40,13 +40,19 @@ class PriceHistory:
             return False
         if trade.trade_id in self._trade_id_set:
             return False
-        if self.samples and trade.timestamp_ms < self.samples[-1]["timestamp_ms"]:
-            return False
-        self.samples.append({
+        sample = {
             "price": trade.price,
             "timestamp_ms": trade.timestamp_ms,
             "trade_id": trade.trade_id,
-        })
+        }
+        if trade.is_snapshot:
+            samples = [*self.samples, sample]
+            samples.sort(key=lambda item: (item["timestamp_ms"], item["trade_id"]))
+            self.samples = deque(samples[-self.samples.maxlen :], maxlen=self.samples.maxlen)
+        else:
+            if self.samples and trade.timestamp_ms < self.samples[-1]["timestamp_ms"]:
+                return False
+            self.samples.append(sample)
         self._remember_id(trade.trade_id)
         return True
 

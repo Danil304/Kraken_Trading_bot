@@ -21,6 +21,7 @@ class BotConfig:
     stop_loss_pct: float
     reconnect_seconds: float
     heartbeat_seconds: float
+    status_interval_minutes: float
     history_limit: int
     binance_symbol: str
     binance_interval: str
@@ -48,6 +49,9 @@ def load_config(path: Path) -> BotConfig:
     stop_loss_pct = parser.getfloat("simulation", "stop_loss_pct")
     reconnect_seconds = parser.getfloat("application", "reconnect_seconds")
     heartbeat_seconds = parser.getfloat("application", "heartbeat_seconds")
+    status_interval_minutes = parser.getfloat(
+        "application", "status_interval_minutes", fallback=20.0
+    )
     history_limit = parser.getint("application", "history_limit")
     binance_symbol = parser.get("binance", "symbol", fallback="BTCUSDT").strip().upper()
     binance_interval = parser.get("binance", "interval", fallback="1h").strip()
@@ -73,6 +77,8 @@ def load_config(path: Path) -> BotConfig:
         raise ValueError("stop_loss_pct must be between 2 and 4")
     if reconnect_seconds <= 0 or not 0 < heartbeat_seconds < 10:
         raise ValueError("Reconnect must be positive and heartbeat_seconds must be below 10")
+    if status_interval_minutes <= 0:
+        raise ValueError("status_interval_minutes must be positive")
     if not binance_symbol.isalnum():
         raise ValueError("binance.symbol must contain only letters and digits")
     if binance_symbol != pair.replace("-", ""):
@@ -103,6 +109,7 @@ def load_config(path: Path) -> BotConfig:
         stop_loss_pct=stop_loss_pct,
         reconnect_seconds=reconnect_seconds,
         heartbeat_seconds=heartbeat_seconds,
+        status_interval_minutes=status_interval_minutes,
         history_limit=history_limit,
         binance_symbol=binance_symbol,
         binance_interval=binance_interval,

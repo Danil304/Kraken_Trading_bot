@@ -29,6 +29,87 @@ BANNER = """
 """
 
 
+def required_indicator_samples(config: BotConfig) -> int:
+    return max(
+        config.long_ma + 1,
+        config.rsi_period + 1,
+        config.momentum_period + 1,
+    )
+
+
+def log_account_balances(
+    signal_logger: SignalLogger, balances: dict[str, object], label: str
+) -> None:
+    signal_logger.info("%s", label)
+    if not balances:
+        signal_logger.info("No Spot Trading account balances were returned.")
+        return
+    for account_id, assets in sorted(balances.items()):
+        account_name = account_id or "main"
+        if not isinstance(assets, dict):
+            raise RuntimeError(f"CEX.IO returned invalid balance data for account {account_name}.")
+        for asset, amounts in sorted(assets.items()):
+            if not isinstance(amounts, dict):
+                raise RuntimeError(f"CEX.IO returned invalid {asset} balance data.")
+            signal_logger.info(
+                "CEX.IO account balance | %s | %s: %s (on hold: %s)",
+                account_name,
+                asset,
+                amounts.get("balance", "unknown"),
+                amounts.get("balanceOnHold", "unknown"),
+            )
+
+
+def log_simulated_wallet(
+    signal_logger: SignalLogger,
+    stats: Statistics,
+    simulation: Simulation,
+    current_price: float | None,
+    label: str = "SIMULATED wallet",
+) -> None:
+    summary = stats.summarize(simulation.state, current_price)
+    signal_logger.info(
+        "%s | cash %.2f USDT | equity %.2f USDT (last-price mark) | "
+        "total P/L %+.2f USDT (%+.2f%%) | "
+        "closed trades %d (%d wins, %d losses; win rate %.1f%%) | best/worst %+.2f/%+.2f USDT.",
+        label,
+        summary["cash_balance"],
+        summary["current_balance"],
+        summary["total_pnl"],
+        summary["total_pnl"] / summary["starting_balance"] * 100,
+        summary["trades"],
+        summary["winning_trades"],
+        summary["losing_trades"],
+        summary["win_rate"],
+        summary["best_trade"],
+        summary["worst_trade"],
+    )
+    position = simulation.state.get("position")
+    if position and current_price is not None:
+        amount = float(position["amount"])
+        entry_price = float(position["entry_price"])
+        unrealized_pnl = (
+            amount * current_price * (1 - simulation.config.fee_rate)
+            - float(position["entry_cost"])
+        )
+        signal_logger.info(
+            "Open simulated position: %.8f BTC from %.8f USDT; "
+            "estimated net unrealized P/L %+.2f USDT (%+.3f%%).",
+            amount,
+            entry_price,
+            unrealized_pnl,
+            simulation.net_return_pct(current_price),
+        )
+    elif position:
+        signal_logger.info(
+            "Open simulated position: %.8f BTC from %.8f USDT; current P/L unavailable without a market price.",
+            float(position["amount"]),
+            float(position["entry_price"]),
+        )
+    else:
+        signal_logger.info("Open simulated position: none.")
+
+
 def print_statistics(stats: Statistics, simulation: Simulation, price: float | None) -> None:
     result = stats.summarize(simulation.state, price)
     position = simulation.state.get("position")
@@ -66,28 +147,16 @@ async def run(config: BotConfig) -> None:
     signal_logger = SignalLogger(config.log_directory)
     api_key = os.environ.get("CEX_API_KEY", "").strip()
     api_secret = os.environ.get("CEX_API_SECRET", "").strip()
+    account_client: CEXIOAccountClient | None = None
     if bool(api_key) != bool(api_secret):
         raise ValueError("Set both CEX_API_KEY and CEX_API_SECRET, or leave both unset.")
     if api_key:
         signal_logger.info("Verifying CEX.IO account access and retrieving read-only balances...")
-        balances = await asyncio.to_thread(
-            CEXIOAccountClient(api_key, api_secret).get_balances
+        account_client = CEXIOAccountClient(api_key, api_secret)
+        balances = await asyncio.to_thread(account_client.get_balances)
+        log_account_balances(
+            signal_logger, balances, "CEX.IO account verification succeeded. Spot balances:"
         )
-        signal_logger.info("CEX.IO account verification succeeded. Spot balances:")
-        if not balances:
-            signal_logger.info("No Spot Trading account balances were returned.")
-        for account_id, assets in sorted(balances.items()):
-            account_name = account_id or "main"
-            if not isinstance(assets, dict):
-                raise RuntimeError(f"CEX.IO returned invalid balance data for account {account_name}.")
-            for asset, amounts in sorted(assets.items()):
-                if not isinstance(amounts, dict):
-                    raise RuntimeError(f"CEX.IO returned invalid {asset} balance data.")
-                print(
-                    f"CEX.IO account balance | {account_name} | {asset}: "
-                    f"{amounts.get('balance', 'unknown')} "
-                    f"(on hold: {amounts.get('balanceOnHold', 'unknown')})"
-                )
     else:
         signal_logger.warning(
             "CEX_API_KEY and CEX_API_SECRET are not set; skipping account verification and running public-data-only simulation."
@@ -103,8 +172,113 @@ async def run(config: BotConfig) -> None:
     feed = CEXIODataFeed(config, signal_logger.logger)
     binance_feed = BinanceTechnicalFeed(config, signal_logger.logger)
     binance_task = asyncio.create_task(binance_feed.run())
+    session_started = time.monotonic()
+    report_state: dict[str, object] = {
+        "latest_price": history.prices[-1] if history.samples else None,
+        "latest_trade_time": history.last_timestamp_ms,
+        "live_trade_count": 0,
+    }
+
+    async def periodic_status_report() -> None:
+        while True:
+            await asyncio.sleep(config.status_interval_minutes * 60)
+            elapsed_minutes = (time.monotonic() - session_started) / 60
+            current_price = report_state["latest_price"]
+            if not isinstance(current_price, (int, float)):
+                current_price = None
+            sample_count = len(history.samples)
+            required_samples = required_indicator_samples(config)
+            missing_samples = max(0, required_samples - sample_count)
+            indicator_values = indicator_engine.calculate(history.prices)
+            indicators_ready = indicator_values.ready
+            report_time = datetime.now().astimezone().isoformat(timespec="seconds")
+
+            signal_logger.info(
+                "================ %.0f-MINUTE STATUS (%s) ================",
+                config.status_interval_minutes,
+                report_time,
+            )
+            signal_logger.info(
+                "Runtime %.1f min | accepted live trades %d | CEX.IO price samples %d/%d.",
+                elapsed_minutes,
+                report_state["live_trade_count"],
+                sample_count,
+                required_samples,
+            )
+            if not indicators_ready and missing_samples:
+                signal_logger.info(
+                    "Local indicators not ready: need %d more unique price samples.",
+                    missing_samples,
+                )
+            elif indicators_ready:
+                signal_logger.info(
+                    "Local indicators READY: SMA(%d)=%.8f, RSI(%d)=%.2f, momentum(%d)=%+.4f%%.",
+                    config.short_ma,
+                    indicator_values.short_ma,
+                    config.rsi_period,
+                    indicator_values.rsi,
+                    config.momentum_period,
+                    indicator_values.momentum_pct,
+                )
+            else:
+                signal_logger.error(
+                    "Local indicators are not ready despite %d/%d samples; inspect the price history.",
+                    sample_count,
+                    required_samples,
+                )
+
+            last_trade_ms = report_state["latest_trade_time"]
+            if isinstance(last_trade_ms, int):
+                last_trade_time = datetime.fromtimestamp(
+                    last_trade_ms / 1000, tz=timezone.utc
+                ).astimezone().isoformat(timespec="seconds")
+                signal_logger.info(
+                    "Latest CEX.IO trade: %s at %s (%.0f seconds ago).",
+                    f"{current_price:,.8f}" if current_price is not None else "unavailable",
+                    last_trade_time,
+                    max(0.0, time.time() - last_trade_ms / 1000),
+                )
+            else:
+                signal_logger.info("No accepted CEX.IO trade observed yet.")
+
+            if binance_feed.latest is None:
+                signal_logger.warning("Latest Binance technical analysis is unavailable.")
+            else:
+                signal_logger.info(
+                    "Latest Binance completed-candle analysis: score %+.3f, close %.8f, candle closed %s.",
+                    binance_feed.latest.score,
+                    binance_feed.latest.close,
+                    datetime.fromtimestamp(
+                        binance_feed.latest.candle_close_time_ms / 1000,
+                        tz=timezone.utc,
+                    ).astimezone().isoformat(timespec="seconds"),
+                )
+
+            log_simulated_wallet(signal_logger, stats, simulation, current_price)
+
+            if account_client is not None:
+                try:
+                    balances = await asyncio.to_thread(account_client.get_balances)
+                    log_account_balances(
+                        signal_logger,
+                        balances,
+                        "Latest read-only CEX.IO account balances (also recorded in session log):",
+                    )
+                except (OSError, RuntimeError, ValueError) as exc:
+                    signal_logger.error(
+                        "Could not refresh CEX.IO account balances for status report: %s",
+                        exc,
+                    )
+            else:
+                signal_logger.info(
+                    "Real CEX.IO balances not available; account credentials are not configured."
+                )
+            signal_logger.info("========================================================")
+
+    status_task = asyncio.create_task(periodic_status_report())
 
     signal_logger.info("Starting application in SIMULATION MODE; signals affect only the local virtual portfolio.")
+    signal_logger.info("This run's complete log is being written to %s.", signal_logger.session_log_path)
     signal_logger.info(
         "Virtual settings: starting balance %.2f USDT, position size %.2f USDT, "
         "take-profit target +%.2f%% and stop-loss -%.2f%% net after estimated fees.",
@@ -133,12 +307,15 @@ async def run(config: BotConfig) -> None:
             if not history.add(trade):
                 continue
             last_price = trade.price
+            report_state["latest_price"] = trade.price
+            report_state["latest_trade_time"] = trade.timestamp_ms
 
             if trade.is_snapshot:
                 if len(history.samples) == 1 or len(history.samples) % 50 == 0:
                     signal_logger.info("Loaded public trade-history sample; local price samples: %d.", len(history.samples))
                 continue
 
+            report_state["live_trade_count"] = int(report_state["live_trade_count"]) + 1
             timestamp = datetime.fromtimestamp(trade.timestamp_ms / 1000, tz=timezone.utc)
             signal_logger.info(
                 "%s = %s USDT",
@@ -198,6 +375,11 @@ async def run(config: BotConfig) -> None:
                 checkpoint(store, history, simulation)
                 last_checkpoint = time.monotonic()
     finally:
+        status_task.cancel()
+        try:
+            await status_task
+        except asyncio.CancelledError:
+            pass
         binance_task.cancel()
         try:
             await binance_task
@@ -206,6 +388,9 @@ async def run(config: BotConfig) -> None:
         finally:
             checkpoint(store, history, simulation)
             print_statistics(stats, simulation, last_price)
+            log_simulated_wallet(
+                signal_logger, stats, simulation, last_price, "FINAL SIMULATED wallet"
+            )
             for handler in list(signal_logger.logger.handlers):
                 handler.close()
                 signal_logger.logger.removeHandler(handler)

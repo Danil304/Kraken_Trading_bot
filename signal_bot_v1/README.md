@@ -4,7 +4,7 @@ A read-only Python market monitor and local paper-trading simulator. It consumes
 
 Component versions and the derived overall project version are recorded in the repository-root [`VERSION.json`](../VERSION.json). The API client version remains independently maintained in the root `package.json`.
 
-> **Safety boundary:** When API credentials are provided, V1 makes one read-only private API request at startup to verify access and retrieve Spot Trading balances. Those real balances are informational only; the virtual portfolio still uses `[simulation].initial_balance`. BUY and SELL only update the local simulation. The bot does not submit, cancel, or modify exchange orders and does not move funds.
+> **Safety boundary:** When API credentials are provided, V1 makes a read-only private API request at startup and at each periodic status report to retrieve Spot Trading balances. Those real balances are informational only; the virtual portfolio still uses `[simulation].initial_balance`. BUY and SELL only update the local simulation. The bot does not submit, cancel, or modify exchange orders and does not move funds.
 
 ## Current CEX.IO API used
 
@@ -14,10 +14,10 @@ The implementation was checked against the current [CEX.IO Spot Trading API docu
 - Send `get_pairs_info` and check that `BTC-USDT` is currently listed before subscribing. This dynamic check prevents silently monitoring an unsupported market. The public API returned BTC/USDT in its pair list during development verification.
 - Request one public `get_ticker` response on connect/reconnect to display the latest `last` price immediately, even if the trade stream has not emitted a new trade yet. This one-off ticker is informational and is not inserted into indicator history.
 - Send `trade_subscribe` with `{ "pair": "BTC-USDT" }`.
-- Seed local history from `tradeHistorySnapshot` and process live `tradeUpdate` events. Prices are public trade execution prices.
+- After subscribing, explicitly request `get_trade_history` and seed local history from its recent-trades response, then process live `tradeUpdate` events. The history request is separate from the `trade_subscribe` acknowledgement. Prices are public trade execution prices; historical rows warm indicators only and do not create simulated trades.
 - Send the documented `{"e":"ping"}` message every 8 seconds to stay within the public WebSocket's 10-second client-message requirement.
 
-For CEX.IO market data, the bot uses the public WebSocket. If `CEX_API_KEY` and `CEX_API_SECRET` are set, it also makes one authenticated REST call to `get_my_account_status_v3` at startup to retrieve balances. Balances are printed to the console only, not written to log or simulation files. The API key only needs the CEX.IO **Read** permission; do not grant Trade or funds permissions for this simulator. The secret is read from the process environment, never written to configuration or simulation state. If neither variable is set, account verification is skipped and public-data-only simulation continues. If only one variable is set or account verification fails, startup reports the error rather than silently treating the account as verified. Binance technical scoring uses its separate public REST klines endpoint below, also without authentication. Either exchange can change market availability or API behavior.
+For CEX.IO market data, the bot uses the public WebSocket. If `CEX_API_KEY` and `CEX_API_SECRET` are set, it makes an authenticated read-only REST call to `get_my_account_status_v3` at startup and again at each periodic status report to retrieve current balances. Balances are printed to the console and included in the per-run session log. The API key only needs the CEX.IO **Read** permission; do not grant Trade or funds permissions for this simulator. The secret is read from the process environment, never written to configuration or simulation state. If neither variable is set, account verification is skipped and public-data-only simulation continues. If only one variable is set or account verification fails, startup reports the error rather than silently treating the account as verified. Binance technical scoring uses its separate public REST klines endpoint below, also without authentication. Either exchange can change market availability or API behavior.
 
 Binance public market data is also used for technical scoring. The bot requests 200 klines from `https://data-api.binance.vision/api/v3/klines` (default BTCUSDT, 1h) every five minutes, excludes the currently open candle, and calculates RSI(14), SMA(20/50), and MACD(12/26/9). This is read-only public data and uses no Binance credentials.
 
@@ -63,13 +63,15 @@ Edit `config.ini`:
 - `[strategy]`: short/long SMA, RSI period and thresholds, momentum lookback.
 - `[binance]`: public-data symbol (must match `[market] pair` without its hyphen), candle interval, and refresh interval.
 - `[simulation]`: initial virtual USDT balance, fixed USDT notional per position, estimated fee rate, and net take-profit/stop-loss percentages.
-- `[application]`: reconnect and heartbeat intervals, retained price history, state and log locations.
+- `[application]`: reconnect and heartbeat intervals, 20-minute status-report interval, retained price history, state and log locations.
 
 The current defaults start with 200 virtual USDT, use 50 USDT for each simulated position, target 1% net profit, and limit estimated net loss to 3% of entry cost (both after configured fees). This is a paper-trading balance only. The existing saved state has a 200 USDT balance and no open position or closed trades. The bot continues using its existing entry signals, so smaller positions do not guarantee more frequent opportunities. To intentionally reset a future simulation, stop the bot and remove `data/simulation_state.json`; that discards local simulation state/history but does not affect CEX.IO.
 
 ## Output and restart behavior
 
 - Console and daily text logs: `logs/trading_bot_YYYY-MM-DD.log`.
+- Per-run session log: `logs/trading_bot_session_YYYYMMDD_HHMMSS_microseconds.log`. Each run records the same live status and trade messages shown on screen, including periodic indicator readiness, latest market analyses, simulated wallet/equity/P&L, and—when configured—read-only CEX.IO balances refreshed at each status report. A balance-refresh failure is reported; old balances are not presented as current. Session logs can contain real account balances; protect them accordingly.
+- A status report is written to the console and log every 20 minutes by default. It reports how many unique CEX.IO price samples are still needed for local indicators, the latest available CEX.IO/Binance information, and simulated cash, mark-to-market equity, P/L, open position, and trade performance. A final simulation summary is also written on shutdown. Set `[application].status_interval_minutes` to change the report interval.
 - Append-only CSV: `logs/signals.csv` with `timestamp,price,signal,reason,position,simulated_pnl` (timestamps are UTC). Each processed live trade update is recorded, including HOLD evaluations.
 - Persistent local state: `data/simulation_state.json`. It stores only virtual balances/position, closed virtual trades, recent prices, and trade IDs for duplicate filtering. API credentials and exchange account balances are not saved.
 - A 200-trade public history snapshot warms indicators after startup/reconnect. Snapshot trades seed history but do not generate simulated trades. Historical samples and local portfolio survive normal restarts.

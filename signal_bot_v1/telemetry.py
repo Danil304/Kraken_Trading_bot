@@ -51,8 +51,13 @@ class SignalLogger:
         console.setFormatter(formatter)
         daily = DailyLogHandler(directory)
         daily.setFormatter(formatter)
+        session_time = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S_%f")
+        self.session_log_path = directory / f"trading_bot_session_{session_time}.log"
+        session = logging.FileHandler(self.session_log_path, encoding="utf-8")
+        session.setFormatter(formatter)
         self.logger.addHandler(console)
         self.logger.addHandler(daily)
+        self.logger.addHandler(session)
         self.csv_path = directory / "signals.csv"
         if not self.csv_path.exists() or self.csv_path.stat().st_size == 0:
             with self.csv_path.open("w", newline="", encoding="utf-8") as file:

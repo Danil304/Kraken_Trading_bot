@@ -44,6 +44,34 @@ class CEXIOFeedReplyTests(unittest.TestCase):
 
         self.assertEqual(pending, [snapshot, update])
 
+    def test_wait_for_history_retains_live_updates_received_before_response(self) -> None:
+        update = {"e": "tradeUpdate", "data": {"pair": "BTC-USDT"}}
+        response = {
+            "e": "get_trade_history",
+            "oid": "history-1",
+            "ok": "ok",
+            "data": {"trades": []},
+        }
+        self.feed._receive_json = AsyncMock(side_effect=[update, response])
+
+        result, pending = asyncio.run(
+            self.feed._wait_for_trade_history(self.connection, "history-1")
+        )
+
+        self.assertEqual(result, response)
+        self.assertEqual(pending, [update])
+
+    def test_history_rows_are_parsed_oldest_first_as_snapshots(self) -> None:
+        trades = [
+            {"price": "102", "tradeId": "2000-0", "dateISO": "1970-01-01T00:00:02Z"},
+            {"price": "101", "tradeId": "1000-0", "dateISO": "1970-01-01T00:00:01Z"},
+        ]
+
+        parsed = self.feed._parse_history_trades(trades)
+
+        self.assertEqual([trade.price for trade in parsed], [101.0, 102.0])
+        self.assertTrue(all(trade.is_snapshot for trade in parsed))
+
 
 if __name__ == "__main__":
     unittest.main()
