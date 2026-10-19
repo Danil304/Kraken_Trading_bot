@@ -17,5 +17,10 @@ coverage
 .nyc*
 xunit.xml
 
+# Local credentials
+.env
+.env.*
+!.env.example
+
 # OS files
 .DS_Store

@@ -1,0 +1,78 @@
+# CEX.IO BTC/USDT Signal Bot — V1
+
+A read-only Python market monitor and local paper-trading simulator. It consumes public BTC/USDT data from CEX.IO and Binance, can optionally verify CEX.IO account access and display Spot Trading balances, combines local and Binance technical signals, records decisions, and maintains a persistent virtual portfolio.
+
+Component versions and the derived overall project version are recorded in the repository-root [`VERSION.json`](../VERSION.json). The API client version remains independently maintained in the root `package.json`.
+
+> **Safety boundary:** When API credentials are provided, V1 makes one read-only private API request at startup to verify access and retrieve Spot Trading balances. Those real balances are informational only; the virtual portfolio still uses `[simulation].initial_balance`. BUY and SELL only update the local simulation. The bot does not submit, cancel, or modify exchange orders and does not move funds.
+
+## Current CEX.IO API used
+
+The implementation was checked against the current [CEX.IO Spot Trading API documentation](https://trade.cex.io/docs/) (documentation showed last updated 2026-06-23) and the public WebSocket was queried read-only during development.
+
+- Connect to `wss://trade.cex.io/api/spot/ws-public` (public TLS WebSocket; no credentials).
+- Send `get_pairs_info` and check that `BTC-USDT` is currently listed before subscribing. This dynamic check prevents silently monitoring an unsupported market. The public API returned BTC/USDT in its pair list during development verification.
+- Request one public `get_ticker` response on connect/reconnect to display the latest `last` price immediately, even if the trade stream has not emitted a new trade yet. This one-off ticker is informational and is not inserted into indicator history.
+- Send `trade_subscribe` with `{ "pair": "BTC-USDT" }`.
+- Seed local history from `tradeHistorySnapshot` and process live `tradeUpdate` events. Prices are public trade execution prices.
+- Send the documented `{"e":"ping"}` message every 8 seconds to stay within the public WebSocket's 10-second client-message requirement.
+
+For CEX.IO market data, the bot uses the public WebSocket. If `CEX_API_KEY` and `CEX_API_SECRET` are set, it also makes one authenticated REST call to `get_my_account_status_v3` at startup to retrieve balances. Balances are printed to the console only, not written to log or simulation files. The API key only needs the CEX.IO **Read** permission; do not grant Trade or funds permissions for this simulator. The secret is read from the process environment, never written to configuration or simulation state. If neither variable is set, account verification is skipped and public-data-only simulation continues. If only one variable is set or account verification fails, startup reports the error rather than silently treating the account as verified. Binance technical scoring uses its separate public REST klines endpoint below, also without authentication. Either exchange can change market availability or API behavior.
+
+Binance public market data is also used for technical scoring. The bot requests 200 klines from `https://data-api.binance.vision/api/v3/klines` (default BTCUSDT, 1h) every five minutes, excludes the currently open candle, and calculates RSI(14), SMA(20/50), and MACD(12/26/9). This is read-only public data and uses no Binance credentials.
+
+## Requirements and run on Windows
+
+Requires Python 3.9 or newer and an internet connection.
+
+1. Open PowerShell in this folder.
+2. (Recommended) Create and activate a virtual environment: `py -m venv .venv` then `.venv\\Scripts\\Activate.ps1`.
+3. Install dependencies: `py -m pip install -r requirements.txt`.
+4. Review `config.ini`.
+5. Run `py main.py` for public-data-only simulation. To include a read-only CEX.IO account check, create an API key with **Read** permission only, then set the credentials in PowerShell before starting the bot:
+
+   ```powershell
+   $env:CEX_API_KEY = Read-Host "CEX.IO API key"
+   $secureSecret = Read-Host "CEX.IO API secret" -AsSecureString
+   $env:CEX_API_SECRET = [System.Net.NetworkCredential]::new("", $secureSecret).Password
+   py main.py
+   Remove-Item Env:CEX_API_KEY, Env:CEX_API_SECRET
+   ```
+
+   Leave both variables unset to run the previous public-data-only simulation. Never share or commit API credentials.
+6. Stop with Ctrl+C. Local state is checkpointed and saved on shutdown.
+
+No credentials or `.env` file are required for public-data-only simulation.
+
+## Strategy
+
+- The local signal is +1 for BUY, -1 for SELL, and 0 for HOLD. A local BUY/SELL is produced by the SMA crossover with the existing RSI and momentum confirmations.
+- Binance casts three equally weighted votes: RSI (<30 bullish, >70 bearish), price/SMA trend (close > SMA20 > SMA50 bullish; inverse bearish), and MACD versus its signal line. The Binance score is the average of those votes, ranging from -1 to +1.
+- The combined score is 50% local and 50% Binance. A score of at least +0.5 produces a simulated BUY while flat; thus, unanimous Binance technicals can initiate a simulated trade without a local crossover. If Binance data is unavailable, the strategy holds rather than trading on a partial score.
+- The simulator sizes each buy to the configured fixed USDT notional (`position_size_usdt`), converted into BTC at the live CEX.IO trade price, and prevents opening a second position while one is already open.
+- An open simulated position is sold when estimated net return reaches either the `take_profit_pct` or the `stop_loss_pct` limit, after accounting for configured entry and exit fee estimates. Bearish indicator SELL signals alone do not close a position before either risk limit; without a price update, neither threshold can be checked. Profit targets and stop-losses are not guaranteed execution prices.
+- Binance determines technical direction, but simulated entry/exit prices still come from the live CEX.IO trade feed.
+- RSI is calculated from simple average gains/losses over its configured period. SMA/RSI/momentum use individual exchange trade prints, not fixed-interval candles. Therefore, trade activity affects sample spacing; signals are for evaluation, not a promise of performance.
+- The simulator deducts estimated entry/exit fees and closes the whole virtual position at the target. No slippage is modeled.
+
+## Configuration
+
+Edit `config.ini`:
+
+- `[market] pair`: defaults to `BTC-USDT` (exchange format; displayed as BTC/USDT).
+- `[strategy]`: short/long SMA, RSI period and thresholds, momentum lookback.
+- `[binance]`: public-data symbol (must match `[market] pair` without its hyphen), candle interval, and refresh interval.
+- `[simulation]`: initial virtual USDT balance, fixed USDT notional per position, estimated fee rate, and net take-profit/stop-loss percentages.
+- `[application]`: reconnect and heartbeat intervals, retained price history, state and log locations.
+
+The current defaults start with 200 virtual USDT, use 50 USDT for each simulated position, target 1% net profit, and limit estimated net loss to 3% of entry cost (both after configured fees). This is a paper-trading balance only. The existing saved state has a 200 USDT balance and no open position or closed trades. The bot continues using its existing entry signals, so smaller positions do not guarantee more frequent opportunities. To intentionally reset a future simulation, stop the bot and remove `data/simulation_state.json`; that discards local simulation state/history but does not affect CEX.IO.
+
+## Output and restart behavior
+
+- Console and daily text logs: `logs/trading_bot_YYYY-MM-DD.log`.
+- Append-only CSV: `logs/signals.csv` with `timestamp,price,signal,reason,position,simulated_pnl` (timestamps are UTC). Each processed live trade update is recorded, including HOLD evaluations.
+- Persistent local state: `data/simulation_state.json`. It stores only virtual balances/position, closed virtual trades, recent prices, and trade IDs for duplicate filtering. API credentials and exchange account balances are not saved.
+- A 200-trade public history snapshot warms indicators after startup/reconnect. Snapshot trades seed history but do not generate simulated trades. Historical samples and local portfolio survive normal restarts.
+- CEX.IO public WebSocket disconnects are retried automatically every configured interval. Invalid messages are skipped and logged.
+
+Current balance in the results is mark-to-market (virtual cash plus the open BTC position valued at the latest observed trade); available balance is virtual cash. Trade P/L and both exit thresholds account for configured simulated fees. Fees are estimates; the feed uses last trade prices and does not model slippage, so exit thresholds are not guaranteed execution prices or real-world outcomes.

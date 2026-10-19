@@ -154,3 +154,33 @@ try {
   console.error(err)
 }
 ```
+
+## Python signal bot (`signal_bot_v1`)
+
+The repository also includes a separate Python BTC/USDT market monitor and paper-trading simulator in `signal_bot_v1/`. It reads public CEX.IO and Binance market data, optionally makes a read-only CEX.IO account-balance check when credentials are supplied, and maintains a local virtual portfolio. It never places real orders. See [`signal_bot_v1/README.md`](signal_bot_v1/README.md) for setup, configuration, strategy, and output details.
+
+### Python files
+
+- `VERSION.json` — Project version manifest with separate API client, trading strategy, simulation, and real-trading component versions/statuses, plus the derived overall version.
+- `main.py` — Application entry point. Loads configuration, wires both market-data sources, indicators, strategy, simulation, and logging together, processes incoming trades, and checkpoints state on shutdown.
+- `cexio_feed.py` — Connects to CEX.IO's public WebSocket, checks that the configured pair is available, gets an informational ticker, subscribes to public trades, and parses snapshot and live trade messages.
+- `account.py` — Optionally verifies CEX.IO API credentials with the read-only account status endpoint and displays Spot Trading balances; it does not submit orders.
+- `binance_technicals.py` — Fetches public Binance klines, excludes the open candle, calculates RSI/SMA/MACD votes, and supplies the technical score to the strategy.
+- `config.py` — Defines the bot configuration, reads `config.ini`, validates settings, and resolves the state and log paths.
+- `config.ini` — Default markets, indicator and strategy parameters, Binance refresh interval, virtual balance and trade amount, estimated fee, reconnect and heartbeat intervals, and output locations.
+- `indicators.py` — Calculates short/long simple moving averages, RSI, and momentum from observed trade prices.
+- `strategy.py` — Combines the local SMA crossover/RSI/momentum signal with the Binance technical score to produce simulated BUY, SELL, or HOLD decisions.
+- `simulation.py` — Applies simulated BUY/SELL decisions to the local virtual balance and position, including USDT-sized positions, a fee-adjusted take-profit exit, and realized P/L. It has no exchange connection.
+- `price_history.py` — Maintains bounded price/trade history, filters duplicate or invalid trades, and restores/export samples for persistence.
+- `state.py` — Loads and saves the local simulation state as JSON.
+- `statistics.py` — Summarizes the virtual portfolio, including mark-to-market equity and closed-trade results.
+- `telemetry.py` — Writes console and daily text logs, plus the append-only CSV of signals.
+- `models.py` — Defines data structures shared by the feed, indicator calculations, and strategy.
+- `__init__.py` — Marks the directory as a Python package.
+- `requirements.txt` — Lists the Python dependency required by the bot.
+
+Run the Python bot from inside `signal_bot_v1` with `py main.py` after installing its requirements. Its simulated trades and results are for evaluation only.
+
+### Component versioning
+
+`VERSION.json` tracks the API client, trading strategy, simulation mode, and real-trading mode independently. The overall version follows the highest semantic version among implemented components; currently that is the API client's `2.0.1`. When changing a component version, update its entry and recalculate `overall.version` using the documented rule. Real trading is marked `not_implemented` and is excluded until that mode is actually implemented.
