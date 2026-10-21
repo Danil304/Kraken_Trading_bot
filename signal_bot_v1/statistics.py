@@ -8,8 +8,11 @@ class Statistics:
         trades = state["closed_trades"]
         pnls = [float(trade["pnl"]) for trade in trades]
         balance = float(state["balance"])
-        position = state.get("position")
-        btc_amount = float(position["amount"]) if position else 0.0
+        positions = state.get("positions", [])
+        legacy_position = state.get("position")
+        btc_amount = sum(float(position["amount"]) for position in positions)
+        if legacy_position:
+            btc_amount += float(legacy_position["amount"])
         equity = balance + btc_amount * (current_price or 0.0)
         wins = sum(pnl > 0 for pnl in pnls)
         losses = sum(pnl < 0 for pnl in pnls)

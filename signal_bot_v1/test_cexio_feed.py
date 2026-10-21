@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import unittest
 from pathlib import Path
@@ -71,6 +72,30 @@ class CEXIOFeedReplyTests(unittest.TestCase):
 
         self.assertEqual([trade.price for trade in parsed], [101.0, 102.0])
         self.assertTrue(all(trade.is_snapshot for trade in parsed))
+        self.assertEqual(
+            self.feed.diagnostics()["message_counts"]["history_rows_parsed"], 2
+        )
+
+    def test_diagnostics_count_received_frames_and_events(self) -> None:
+        connection = AsyncMock()
+        connection.recv = AsyncMock(
+            return_value=json.dumps({"e": "pong", "data": {}})
+        )
+
+        asyncio.run(self.feed._receive_json(connection))
+
+        diagnostics = self.feed.diagnostics()
+        self.assertEqual(diagnostics["websocket_frames"], 1)
+        self.assertEqual(diagnostics["last_ws_event"], "pong")
+        self.assertEqual(diagnostics["event_counts"], {"pong": 1})
+        self.assertIsNotNone(diagnostics["last_ws_age_seconds"])
+
+    def test_invalid_history_rows_are_counted(self) -> None:
+        parsed = self.feed._parse_history_trades([{"price": "not-a-price"}])
+
+        self.assertEqual(parsed, [])
+        self.assertEqual(self.feed.diagnostics()["message_counts"]["invalid_history_rows"], 1)
+        self.assertEqual(self.feed.diagnostics()["message_counts"]["history_rows_parsed"], 0)
 
 
 if __name__ == "__main__":

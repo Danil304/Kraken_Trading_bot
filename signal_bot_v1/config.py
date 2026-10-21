@@ -14,11 +14,14 @@ class BotConfig:
     rsi_overbought: float
     rsi_oversold: float
     momentum_period: int
+    buy_score_threshold: float
+    sell_score_threshold: float
     initial_balance: float
-    position_size_usdt: float
+    position_fraction: float
     fee_rate: float
     take_profit_pct: float
     stop_loss_pct: float
+    max_open_positions: int
     reconnect_seconds: float
     heartbeat_seconds: float
     status_interval_minutes: float
@@ -42,11 +45,14 @@ def load_config(path: Path) -> BotConfig:
     rsi_overbought = parser.getfloat("strategy", "rsi_overbought")
     rsi_oversold = parser.getfloat("strategy", "rsi_oversold")
     momentum_period = parser.getint("strategy", "momentum_period")
+    buy_score_threshold = parser.getfloat("strategy", "buy_score_threshold", fallback=0.25)
+    sell_score_threshold = parser.getfloat("strategy", "sell_score_threshold", fallback=0.25)
     initial_balance = parser.getfloat("simulation", "initial_balance")
-    position_size_usdt = parser.getfloat("simulation", "position_size_usdt")
+    position_fraction = parser.getfloat("simulation", "position_fraction", fallback=0.25)
     fee_rate = parser.getfloat("simulation", "fee_rate")
     take_profit_pct = parser.getfloat("simulation", "take_profit_pct")
     stop_loss_pct = parser.getfloat("simulation", "stop_loss_pct")
+    max_open_positions = parser.getint("simulation", "max_open_positions", fallback=1)
     reconnect_seconds = parser.getfloat("application", "reconnect_seconds")
     heartbeat_seconds = parser.getfloat("application", "heartbeat_seconds")
     status_interval_minutes = parser.getfloat(
@@ -63,12 +69,16 @@ def load_config(path: Path) -> BotConfig:
         raise ValueError("long_ma must be greater than short_ma, and both must be positive")
     if min(rsi_period, momentum_period, history_limit) < 1:
         raise ValueError("Indicator periods and history_limit must be positive")
+    if not 0 < buy_score_threshold <= 1 or not 0 < sell_score_threshold <= 1:
+        raise ValueError("BUY and SELL score thresholds must be in the range (0, 1]")
     if not 0 < rsi_oversold < rsi_overbought < 100:
         raise ValueError("RSI thresholds must satisfy 0 < oversold < overbought < 100")
-    if initial_balance <= 0 or position_size_usdt <= 0:
-        raise ValueError("Initial balance and simulated position size must be positive")
-    if position_size_usdt * (1 + fee_rate) > initial_balance:
-        raise ValueError("position_size_usdt plus entry fee cannot exceed initial_balance")
+    if initial_balance <= 0:
+        raise ValueError("Initial balance must be positive")
+    if not 0 < position_fraction <= 1:
+        raise ValueError("position_fraction must be in the range (0, 1]")
+    if max_open_positions < 1:
+        raise ValueError("max_open_positions must be at least 1")
     if not 0 <= fee_rate < 1:
         raise ValueError("fee_rate must be in the range [0, 1)")
     if take_profit_pct <= 0:
@@ -102,11 +112,14 @@ def load_config(path: Path) -> BotConfig:
         rsi_overbought=rsi_overbought,
         rsi_oversold=rsi_oversold,
         momentum_period=momentum_period,
+        buy_score_threshold=buy_score_threshold,
+        sell_score_threshold=sell_score_threshold,
         initial_balance=initial_balance,
-        position_size_usdt=position_size_usdt,
+        position_fraction=position_fraction,
         fee_rate=fee_rate,
         take_profit_pct=take_profit_pct,
         stop_loss_pct=stop_loss_pct,
+        max_open_positions=max_open_positions,
         reconnect_seconds=reconnect_seconds,
         heartbeat_seconds=heartbeat_seconds,
         status_interval_minutes=status_interval_minutes,

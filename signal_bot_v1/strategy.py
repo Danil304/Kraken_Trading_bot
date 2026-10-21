@@ -11,7 +11,6 @@ class Strategy:
 
     LOCAL_WEIGHT = 0.5
     BINANCE_WEIGHT = 0.5
-    TRADE_THRESHOLD = 0.5
 
     def __init__(self, config: BotConfig) -> None:
         self.config = config
@@ -21,7 +20,10 @@ class Strategy:
         values: IndicatorSnapshot,
         has_position: bool,
         binance: BinanceTechnicalSnapshot | None = None,
+        can_open_position: bool | None = None,
     ) -> StrategyDecision:
+        if can_open_position is None:
+            can_open_position = not has_position
         local_decision = self._evaluate_local(values, has_position)
         if binance is None:
             return StrategyDecision("HOLD", (
@@ -39,8 +41,8 @@ class Strategy:
             f"Combined score {combined_score:+.3f} "
             f"(local={local_score:+.1f} x {self.LOCAL_WEIGHT:.2f}, "
             f"Binance={binance.score:+.3f} x {self.BINANCE_WEIGHT:.2f}); "
-            f"BUY threshold=+{self.TRADE_THRESHOLD:.2f}, "
-            f"SELL threshold=-{self.TRADE_THRESHOLD:.2f}.",
+            f"BUY threshold=+{self.config.buy_score_threshold:.2f}, "
+            f"SELL threshold=-{self.config.sell_score_threshold:.2f}.",
             f"Binance completed candle {candle_time}: RSI={binance.rsi:.2f} "
             f"(score {binance.rsi_score:+d}), trend={binance.trend_score:+d} "
             f"(close {binance.close:.8f}, SMA20 {binance.sma20:.8f}, "
@@ -50,10 +52,15 @@ class Strategy:
             *local_decision.reasons,
         )
 
-        if not has_position and combined_score >= self.TRADE_THRESHOLD:
+        if can_open_position and combined_score >= self.config.buy_score_threshold:
             return StrategyDecision("BUY", reasons)
-        if has_position and combined_score <= -self.TRADE_THRESHOLD:
+        if has_position and combined_score <= -self.config.sell_score_threshold:
             return StrategyDecision("SELL", reasons)
+        if not can_open_position:
+            return StrategyDecision(
+                "HOLD",
+                (*reasons, f"Maximum open simulated positions reached ({self.config.max_open_positions})."),
+            )
         return StrategyDecision("HOLD", reasons)
 
     def _evaluate_local(self, values: IndicatorSnapshot, has_position: bool) -> StrategyDecision:

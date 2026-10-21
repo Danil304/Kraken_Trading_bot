@@ -38,9 +38,9 @@ class StatusReportingTests(unittest.TestCase):
                 log_simulated_wallet(logger, Statistics(), simulation, 101.0)
 
                 report = logger.session_log_path.read_text(encoding="utf-8")
-                self.assertIn("equity 200.45 USDT", report)
-                self.assertIn("total P/L +0.45 USDT", report)
-                self.assertIn("net unrealized P/L +0.40 USDT", report)
+                self.assertIn("equity 200.58 USDT", report)
+                self.assertIn("total P/L +0.38 USDT", report)
+                self.assertIn("net unrealized P/L +0.25 USDT", report)
             finally:
                 for handler in list(logger.logger.handlers):
                     handler.close()

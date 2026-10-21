@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -103,6 +104,37 @@ class CombinedStrategyTests(unittest.TestCase):
 
         self.assertEqual(decision.signal, "BUY")
 
+    def test_lowered_threshold_allows_mixed_bullish_binance_score_to_buy(self) -> None:
+        mixed_bullish = replace(
+            self.binance_snapshot(1),
+            rsi_score=1,
+            trend_score=1,
+            macd_score=0,
+        )
+
+        decision = self.strategy.evaluate(
+            self.local_snapshot(), False, mixed_bullish
+        )
+
+        self.assertGreater(self.strategy.config.buy_score_threshold, 0)
+        self.assertLess(self.strategy.config.buy_score_threshold, 0.5)
+        self.assertEqual(decision.signal, "BUY")
+
+    def test_existing_position_does_not_prevent_opening_another_available_slot(self) -> None:
+        decision = self.strategy.evaluate(
+            self.local_snapshot(), True, self.binance_snapshot(1), True
+        )
+
+        self.assertEqual(decision.signal, "BUY")
+
+    def test_position_limit_prevents_an_additional_buy(self) -> None:
+        decision = self.strategy.evaluate(
+            self.local_snapshot(), True, self.binance_snapshot(1), False
+        )
+
+        self.assertEqual(decision.signal, "HOLD")
+        self.assertTrue(any("Maximum open simulated positions" in reason for reason in decision.reasons))
+
     def test_conflicting_sources_cancel_to_hold(self) -> None:
         decision = self.strategy.evaluate(
             self.local_snapshot("up"), False, self.binance_snapshot(-1)
@@ -128,6 +160,22 @@ class CombinedStrategyTests(unittest.TestCase):
 
         self.assertEqual(self.strategy.evaluate(local, True, bearish).signal, "SELL")
         self.assertEqual(self.strategy.evaluate(local, False, bearish).signal, "HOLD")
+
+    def test_lowered_sell_threshold_allows_mixed_bearish_score(self) -> None:
+        mixed_bearish = replace(
+            self.binance_snapshot(-1),
+            rsi_score=-1,
+            trend_score=-1,
+            macd_score=0,
+        )
+
+        decision = self.strategy.evaluate(
+            self.local_snapshot(), True, mixed_bearish
+        )
+
+        self.assertGreater(self.strategy.config.sell_score_threshold, 0)
+        self.assertLess(self.strategy.config.sell_score_threshold, 0.5)
+        self.assertEqual(decision.signal, "SELL")
 
 
 if __name__ == "__main__":

@@ -40,6 +40,21 @@ class PriceHistoryTests(unittest.TestCase):
 
         self.assertFalse(added)
         self.assertEqual(history.prices, [103.0])
+        self.assertEqual(history.rejected_out_of_order, 1)
+
+    def test_duplicate_trade_is_counted(self) -> None:
+        history = PriceHistory(
+            limit=10,
+            saved_samples=[
+                {"price": 103.0, "timestamp_ms": 3000, "trade_id": "existing"}
+            ],
+            saved_ids=["existing"],
+        )
+
+        added = history.add(MarketTrade(103.0, 3000, "existing"))
+
+        self.assertFalse(added)
+        self.assertEqual(history.rejected_duplicates, 1)
 
     def test_snapshot_history_respects_sample_limit(self) -> None:
         history = PriceHistory(limit=2, saved_samples=[], saved_ids=[])

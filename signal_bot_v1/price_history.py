@@ -12,6 +12,8 @@ class PriceHistory:
         self.samples: deque[dict[str, Any]] = deque(maxlen=limit)
         self.trade_ids: deque[str] = deque(maxlen=max(limit, 5000))
         self._trade_id_set: set[str] = set()
+        self.rejected_duplicates = 0
+        self.rejected_out_of_order = 0
         for sample in saved_samples[-limit:]:
             try:
                 price = float(sample["price"])
@@ -39,6 +41,7 @@ class PriceHistory:
         if not math.isfinite(trade.price) or trade.price <= 0 or trade.timestamp_ms < 0:
             return False
         if trade.trade_id in self._trade_id_set:
+            self.rejected_duplicates += 1
             return False
         sample = {
             "price": trade.price,
@@ -51,6 +54,7 @@ class PriceHistory:
             self.samples = deque(samples[-self.samples.maxlen :], maxlen=self.samples.maxlen)
         else:
             if self.samples and trade.timestamp_ms < self.samples[-1]["timestamp_ms"]:
+                self.rejected_out_of_order += 1
                 return False
             self.samples.append(sample)
         self._remember_id(trade.trade_id)

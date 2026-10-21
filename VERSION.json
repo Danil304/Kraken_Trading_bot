@@ -13,7 +13,7 @@
       "status": "implemented"
     },
     "simulation_mode": {
-      "version": "1.1.0",
+      "version": "1.5.0",
       "status": "implemented"
     },
     "real_trading_mode": {

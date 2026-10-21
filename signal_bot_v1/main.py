@@ -13,6 +13,7 @@ from cexio_feed import CEXIODataFeed
 from binance_technicals import BinanceTechnicalFeed
 from config import BotConfig, load_config
 from indicators import Indicators
+from models import StrategyDecision
 from price_history import PriceHistory
 from simulation import Simulation
 from state import StateStore
@@ -84,27 +85,33 @@ def log_simulated_wallet(
         summary["best_trade"],
         summary["worst_trade"],
     )
-    position = simulation.state.get("position")
-    if position and current_price is not None:
-        amount = float(position["amount"])
-        entry_price = float(position["entry_price"])
-        unrealized_pnl = (
-            amount * current_price * (1 - simulation.config.fee_rate)
-            - float(position["entry_cost"])
-        )
+    if simulation.positions and current_price is not None:
         signal_logger.info(
-            "Open simulated position: %.8f BTC from %.8f USDT; "
-            "estimated net unrealized P/L %+.2f USDT (%+.3f%%).",
-            amount,
-            entry_price,
-            unrealized_pnl,
-            simulation.net_return_pct(current_price),
+            "Open simulated positions: %d/%d.",
+            simulation.position_count,
+            simulation.config.max_open_positions,
         )
-    elif position:
+        for position in simulation.positions:
+            amount = float(position["amount"])
+            entry_price = float(position["entry_price"])
+            unrealized_pnl = (
+                amount * current_price * (1 - simulation.config.fee_rate)
+                - float(position["entry_cost"])
+            )
+            signal_logger.info(
+                "Position %d: %.8f BTC from %.8f USDT; estimated net unrealized "
+                "P/L %+.2f USDT (%+.3f%%).",
+                int(position["position_id"]),
+                amount,
+                entry_price,
+                unrealized_pnl,
+                simulation.net_return_pct(current_price, position),
+            )
+    elif simulation.positions:
         signal_logger.info(
-            "Open simulated position: %.8f BTC from %.8f USDT; current P/L unavailable without a market price.",
-            float(position["amount"]),
-            float(position["entry_price"]),
+            "%d/%d simulated positions are open; current P/L unavailable without a market price.",
+            simulation.position_count,
+            simulation.config.max_open_positions,
         )
     else:
         signal_logger.info("Open simulated position: none.")
@@ -112,8 +119,14 @@ def log_simulated_wallet(
 
 def print_statistics(stats: Statistics, simulation: Simulation, price: float | None) -> None:
     result = stats.summarize(simulation.state, price)
-    position = simulation.state.get("position")
-    position_text = f"LONG {float(position['amount']):.8f} BTC @ {float(position['entry_price']):,.2f}" if position else "NONE"
+    position_text = (
+        ", ".join(
+            f"#{int(position['position_id'])} {float(position['amount']):.8f} BTC "
+            f"@ {float(position['entry_price']):,.2f}"
+            for position in simulation.positions
+        )
+        if simulation.positions else "NONE"
+    )
     print("\n========================================================")
     print("                 SIMULATION RESULTS")
     print("========================================================")
@@ -127,14 +140,19 @@ def print_statistics(stats: Statistics, simulation: Simulation, price: float | N
     print(f"Total P/L:            {result['total_pnl']:+,.2f} USDT")
     print(f"Best trade:           {result['best_trade']:+,.2f} USDT")
     print(f"Worst trade:          {result['worst_trade']:+,.2f} USDT")
-    print(f"Current position:     {position_text}")
+    print(
+        f"Open positions:       {simulation.position_count}/"
+        f"{simulation.config.max_open_positions} ({position_text})"
+    )
     print("========================================================\n")
 
 
 def checkpoint(store: StateStore, history: PriceHistory, simulation: Simulation) -> None:
     store.data.update({
         "balance": float(simulation.state["balance"]),
-        "position": simulation.state.get("position"),
+        "positions": simulation.positions,
+        "next_position_id": simulation.state["next_position_id"],
+        "last_entry_candle_time_ms": simulation.state["last_entry_candle_time_ms"],
         "closed_trades": simulation.state["closed_trades"],
         "samples": history.export_samples(),
         "trade_ids": history.export_trade_ids(),
@@ -204,6 +222,62 @@ async def run(config: BotConfig) -> None:
                 report_state["live_trade_count"],
                 sample_count,
                 required_samples,
+            )
+            feed_diagnostics = feed.diagnostics()
+            last_frame_age = feed_diagnostics["last_ws_age_seconds"]
+            if last_frame_age is None:
+                frame_activity = "no WebSocket frames received"
+            else:
+                frame_activity = (
+                    f"last frame {last_frame_age:.0f}s ago "
+                    f"(event={feed_diagnostics['last_ws_event']})"
+                )
+            event_summary = ", ".join(
+                f"{event}={count}"
+                for event, count in sorted(
+                    feed_diagnostics["event_counts"].items(),
+                    key=lambda item: (-item[1], item[0]),
+                )[:10]
+            ) or "none"
+            remaining_events = max(0, len(feed_diagnostics["event_counts"]) - 10)
+            if remaining_events:
+                event_summary += f", plus {remaining_events} other event types"
+            message_counts = feed_diagnostics["message_counts"]
+            ticker_price = feed_diagnostics["latest_ticker_price"]
+            ticker_age = feed_diagnostics["ticker_age_seconds"]
+            ticker_status = (
+                "unavailable"
+                if ticker_price is None
+                else f"{ticker_price:.8f} ({ticker_age:.0f}s ago)"
+            )
+            signal_logger.info(
+                "CEX.IO feed diagnostics | socket=%s, connection attempts=%d, %s; "
+                "frames=%d; events=[%s].",
+                feed_diagnostics["connection_state"],
+                feed_diagnostics["connection_attempts"],
+                frame_activity,
+                feed_diagnostics["websocket_frames"],
+                event_summary,
+            )
+            last_update_age = feed_diagnostics["last_trade_update_age_seconds"]
+            signal_logger.info(
+                "CEX.IO trade diagnostics | live updates received=%d (last %s), "
+                "parsed=%d, invalid=%d, other-pair=%d, ignored messages=%d, "
+                "malformed frames=%d; history rows parsed=%d (invalid=%d); "
+                "local duplicates rejected=%d, out-of-order live trades rejected=%d; "
+                "last fetched ticker=%s.",
+                message_counts.get("trade_updates_received", 0),
+                "never" if last_update_age is None else f"{last_update_age:.0f}s ago",
+                message_counts.get("trade_updates_parsed", 0),
+                message_counts.get("invalid_trade_updates", 0),
+                message_counts.get("other_pair_trade_messages", 0),
+                message_counts.get("ignored_messages", 0),
+                message_counts.get("malformed_frames", 0),
+                message_counts.get("history_rows_parsed", 0),
+                message_counts.get("invalid_history_rows", 0),
+                history.rejected_duplicates,
+                history.rejected_out_of_order,
+                ticker_status,
             )
             if not indicators_ready and missing_samples:
                 signal_logger.info(
@@ -280,25 +354,50 @@ async def run(config: BotConfig) -> None:
     signal_logger.info("Starting application in SIMULATION MODE; signals affect only the local virtual portfolio.")
     signal_logger.info("This run's complete log is being written to %s.", signal_logger.session_log_path)
     signal_logger.info(
-        "Virtual settings: starting balance %.2f USDT, position size %.2f USDT, "
-        "take-profit target +%.2f%% and stop-loss -%.2f%% net after estimated fees.",
+        "Virtual settings: starting balance %.2f USDT, allocation %.0f%% of current "
+        "wallet equity per position (including estimated entry fee), up to %d "
+        "independent positions, estimated fee %.2f%% per side, take-profit target "
+        "+%.2f%% and stop-loss -%.2f%% net after estimated fees.",
         config.initial_balance,
-        config.position_size_usdt,
+        config.position_fraction * 100,
+        config.max_open_positions,
+        config.fee_rate * 100,
         config.take_profit_pct,
         config.stop_loss_pct,
     )
     signal_logger.info("Configuration loaded: market=%s, SMA=%d/%d, RSI=%d, momentum=%d samples.",
                         config.pair, config.short_ma, config.long_ma, config.rsi_period, config.momentum_period)
     signal_logger.info(
-        "Combined decision weights: local strategy=%.2f, Binance technicals=%.2f, threshold=%.2f.",
-        strategy.LOCAL_WEIGHT, strategy.BINANCE_WEIGHT, strategy.TRADE_THRESHOLD,
+        "Combined decision weights: local strategy=%.2f, Binance technicals=%.2f, "
+        "BUY threshold=+%.2f, SELL threshold=-%.2f.",
+        strategy.LOCAL_WEIGHT,
+        strategy.BINANCE_WEIGHT,
+        config.buy_score_threshold,
+        config.sell_score_threshold,
     )
     signal_logger.info("Connecting to the CEX.IO public market-data WebSocket...")
     signal_logger.info("Restored %d local price samples, %d closed simulated trades; virtual cash %.2f USDT.",
                         len(history.samples), len(simulation.state["closed_trades"]), simulation.state["balance"])
+    if simulation.migrated_initial_balance_delta:
+        signal_logger.info(
+            "Migrated saved virtual starting balance by +%.2f USDT; the same amount "
+            "was added to virtual cash, preserving prior profit/loss.",
+            simulation.migrated_initial_balance_delta,
+        )
     if simulation.has_position:
-        signal_logger.info("Restored simulated position: %s BTC at %.8f USDT.",
-                            simulation.state["position"]["amount"], simulation.state["position"]["entry_price"])
+        signal_logger.info(
+            "Restored %d independent simulated positions: %s.",
+            simulation.position_count,
+            ", ".join(
+                "#%d %.8f BTC at %.8f USDT"
+                % (
+                    int(position["position_id"]),
+                    float(position["amount"]),
+                    float(position["entry_price"]),
+                )
+                for position in simulation.positions
+            ),
+        )
 
     last_checkpoint = time.monotonic()
     last_price: float | None = history.prices[-1] if history.samples else None
@@ -336,7 +435,30 @@ async def run(config: BotConfig) -> None:
                 )
 
             signal_logger.info("Evaluating combined CEX.IO and Binance strategy score...")
-            decision = strategy.evaluate(values, simulation.has_position, binance_feed.latest)
+            binance_snapshot = binance_feed.latest
+            decision = strategy.evaluate(
+                values,
+                simulation.has_position,
+                binance_snapshot,
+                simulation.can_open_position,
+            )
+            if decision.signal == "BUY":
+                if binance_snapshot is None:
+                    decision = StrategyDecision(
+                        "HOLD",
+                        (*decision.reasons, "BUY skipped: no completed Binance candle is available."),
+                    )
+                elif not simulation.entry_allowed_on_candle(
+                    binance_snapshot.candle_close_time_ms
+                ):
+                    decision = StrategyDecision(
+                        "HOLD",
+                        (
+                            *decision.reasons,
+                            "BUY skipped: a position was already opened from this completed "
+                            f"Binance candle ({binance_snapshot.candle_close_time_ms}).",
+                        ),
+                    )
             decision = simulation.apply_exit_policy(decision, trade.price)
             signal_logger.info("Combined decision: %s", decision.signal)
             for reason in decision.reasons:
@@ -357,19 +479,53 @@ async def run(config: BotConfig) -> None:
                 if result and not result["ok"]:
                     signal_logger.error("Simulation could not apply %s signal: %s", decision.signal, result["message"])
                 elif result and result["side"] == "BUY":
+                    assert binance_snapshot is not None
+                    simulation.record_entry_candle(binance_snapshot.candle_close_time_ms)
                     signal_logger.info("SIMULATION: BUY (local virtual portfolio only).")
-                    signal_logger.info("Virtual position opened: %.8f BTC at %.8f USDT; estimated fee %.8f USDT.",
-                                       result["amount"], result["price"], result["fee"])
+                    position = result["position"]
+                    if result["cash_limited"]:
+                        signal_logger.info(
+                            "Position size was limited by available virtual cash: "
+                            "target notional %.2f USDT, funded notional %.2f USDT.",
+                            result["target_notional_usdt"],
+                            result["notional_usdt"],
+                        )
+                    signal_logger.info(
+                        "Virtual position #%d opened: %.8f BTC at %.8f USDT "
+                        "(notional %.2f USDT; cost including fee %.2f USDT; "
+                        "estimated fee %.5f USDT); open positions %d/%d.",
+                        int(position["position_id"]),
+                        result["amount"],
+                        result["price"],
+                        result["notional_usdt"],
+                        result["allocation_usdt"],
+                        result["fee"],
+                        simulation.position_count,
+                        config.max_open_positions,
+                    )
                 elif result and result["side"] == "SELL":
                     pnl = result["pnl"]
                     signal_logger.info("SIMULATION: SELL (local virtual portfolio only).")
-                    signal_logger.info("Entry: %.8f | Exit: %.8f | Amount: %.8f BTC",
-                                       result["trade"]["entry_price"], result["price"], result["amount"])
-                    signal_logger.info("Simulated net P/L after configured fees: %+.8f USDT", pnl)
+                    for closed_trade in result["trades"]:
+                        signal_logger.info(
+                            "Closed position #%d: entry %.8f | exit %.8f | "
+                            "amount %.8f BTC | net P/L %+.8f USDT.",
+                            int(closed_trade["position_id"]),
+                            closed_trade["entry_price"],
+                            result["price"],
+                            closed_trade["amount"],
+                            closed_trade["pnl"],
+                        )
+                    signal_logger.info(
+                        "Combined simulated net P/L for this exit: %+.8f USDT", pnl
+                    )
                     print_statistics(stats, simulation, trade.price)
                 checkpoint(store, history, simulation)
             signal_logger.signal(timestamp, trade.price, decision.signal,
-                                 " ".join(decision.reasons), "LONG" if simulation.has_position else "NONE", pnl)
+                                 " ".join(decision.reasons),
+                                 f"LONG {simulation.position_count}/{config.max_open_positions}"
+                                 if simulation.has_position else "NONE",
+                                 pnl)
 
             if time.monotonic() - last_checkpoint >= 30:
                 checkpoint(store, history, simulation)

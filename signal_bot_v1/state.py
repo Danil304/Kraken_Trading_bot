@@ -13,9 +13,10 @@ class StateStore:
     def __init__(self, path: Path, initial_balance: float) -> None:
         self.path = path
         self.data: dict[str, Any] = {
-            "version": 1,
+            "version": 2,
             "balance": initial_balance,
-            "position": None,
+            "positions": [],
+            "last_entry_candle_time_ms": None,
             "closed_trades": [],
             "samples": [],
             "trade_ids": [],
@@ -23,7 +24,7 @@ class StateStore:
         if path.exists():
             try:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
-                if loaded.get("version") != 1:
+                if loaded.get("version") not in (1, 2):
                     raise ValueError("Unsupported simulation-state version")
                 balance = float(loaded["balance"])
                 if not math.isfinite(balance) or balance < 0:
@@ -32,6 +33,13 @@ class StateStore:
                     raise ValueError("Stored closed_trades must be a list")
                 if not isinstance(loaded.get("samples", []), list):
                     raise ValueError("Stored samples must be a list")
+                if loaded.get("version") == 1:
+                    legacy_position = loaded.pop("position", None)
+                    loaded["positions"] = (
+                        [legacy_position] if legacy_position is not None else []
+                    )
+                    loaded["last_entry_candle_time_ms"] = None
+                    loaded["version"] = 2
                 self.data.update(loaded)
             except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
                 raise ValueError(f"Cannot load simulation state at {path}: {exc}") from exc
