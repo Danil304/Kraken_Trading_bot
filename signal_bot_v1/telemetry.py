@@ -42,7 +42,7 @@ class SignalLogger:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.logger = logging.getLogger("cex_signal_bot")
+        self.logger = logging.getLogger("kraken_signal_bot")
         self.logger.setLevel(logging.INFO)
         self.logger.propagate = False
         self.logger.handlers.clear()

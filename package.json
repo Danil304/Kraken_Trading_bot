@@ -1,19 +1,12 @@
 {
-  "name": "@cex-io/cexio-spot-trading",
+  "name": "@kraken/kraken-spot-trading",
   "version": "2.0.1",
-  "description": "The official Node.js client for CEX.IO Spot Trading API",
+  "description": "The official Node.js client for Kraken Spot Trading API",
   "main": "index.js",
   "directories": {
     "lib": "lib"
   },
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/cex-io-exchange/cexio-spot-trading.git"
-  },
-  "bugs": {
-    "url": "https://github.com/cex-io-exchange/cexio-spot-trading/issues"
-  },
-  "homepage": "https://github.com/cex-io-exchange/cexio-spot-trading",
+  "homepage": "https://docs.kraken.com/exchange/",
   "engines": {
     "node": ">=14"
   },
@@ -28,7 +21,7 @@
     "ethereum",
     "trade"
   ],
-  "author": "cex.io",
+  "author": "Kraken",
   "license": "MIT",
   "dependencies": {
     "node-fetch": "^2.6.9",

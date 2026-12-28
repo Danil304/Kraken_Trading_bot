@@ -126,7 +126,7 @@ class BinanceTechnicalFeed:
         })
         request = Request(
             f"{BINANCE_KLINES_URL}?{query}",
-            headers={"User-Agent": "CEX-IO-Signal-Bot/1.0"},
+            headers={"User-Agent": "Kraken-Signal-Bot/1.0"},
         )
         with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             payload: Any = json.load(response)

@@ -1,6 +1,6 @@
-# CEX.IO Spot Trading
+# Kraken Spot Trading
 
-The official Node.js client for CEX.IO Spot Trading API (https://trade.cex.io/docs)
+The Kraken integration for REST and WebSocket market data (https://docs.kraken.com/exchange/api-reference/overview)
 
 ## Features
 
@@ -11,13 +11,13 @@ The official Node.js client for CEX.IO Spot Trading API (https://trade.cex.io/do
 ## Installation
 
 ```bash
-npm install @cex-io/cexio-spot-trading
+npm install @kraken/kraken-spot-trading
 ```
 
 ## Rest client
 
 ```js
-const { RestClient } = require('@cex-io/cexio-spot-trading')
+const { RestClient } = require('@kraken/kraken-spot-trading')
 const defaultClient = new RestClient()
 const authenticatedClient = new RestClient(apiKey, apiSecret, options)
 ```
@@ -34,9 +34,9 @@ Available client options described below, they all are optional:
   Client will check requests count and prevent from spam the server. You can ask to increase this limit.
 - `timeout` _integer_ - Request timeout in milliseconds. Default is 30000.
 - `rejectUnauthorized` _boolean_ - This option useful when you test demo env. Default is true.
-- `host` _string_ - Can be changed to test your bot on demo environment. Default is 'https://trade.cex.io/api/spot/'
-- `apiUrlPublic` _string_ - Use a concrete url for public API calls. This option overrides `host` value. Default is 'https://trade.cex.io/api/spot/rest-public/'
-- `apiUrl` _string_ - Use a concrete url for private API calls. This option overrides `host` value. Default is 'https://trade.cex.io/api/spot/rest/'
+- `host` _string_ - Can be changed to test your bot on demo environment. Default is 'https://api.kraken.com'
+- `apiUrlPublic` _string_ - Use a concrete url for public API calls. This option overrides `host` value. Default is 'https://api.kraken.com/0/public'
+- `apiUrl` _string_ - Use a concrete url for private API calls. This option overrides `host` value. Default is 'https://api.kraken.com/0/private'
 
 
 ### Public actions
@@ -45,10 +45,10 @@ To make a public request use `async callPublic(action, params)` method.
 This method return `Promise` which resolves with server response.
 If some error was occurred then method rejects with status code and error description.
 
-For more details check [api reference](https://trade.cex.io/docs).
+For more details check the [Kraken API reference](https://docs.kraken.com/exchange/api-reference/overview).
 
 ```js
-const { RestClient } = require('@cex-io/cexio-spot-trading')
+const { RestClient } = require('@kraken/kraken-spot-trading')
 
 const client = new RestClient()
 
@@ -70,7 +70,7 @@ try {
 To make private api calls use `async callPrivate(action, params)`. It's similar to public method but requires `apiKey` and `apiSecret` arguments to client initialization. Each private request is signed with `HMAC sha256` so if key is incorrect or signature is wrong client will return rejected promise with error like this `{ error: 'Authorization Failed', statusCode: 401 }`
 
 ```js
-const { RestClient } = require('@cex-io/cexio-spot-trading')
+const { RestClient } = require('@kraken/kraken-spot-trading')
 
 const key = '_account_api_key_'
 const secret = '_account_api_secret_'
@@ -98,7 +98,7 @@ Success response example:
 ## WebSocket client
 
 ```js
-const { WebsocketClient } = require('@cex-io/cexio-spot-trading')
+const { WebsocketClient } = require('@kraken/kraken-spot-trading')
 const ws = new WebsocketClient(apiKey, apiSecret, options)
 ```
 
@@ -112,9 +112,9 @@ Available client options described below, they all are optional:
 
 - `wsReplyTimeout` _integer_ - Request timeout in milliseconds. Default is 30000.
 - `rejectUnauthorized` _boolean_ - This option useful when you test demo env. Default is true.
-- `host` _string_ - Can be changed to test your bot on demo environment. Default is 'wss://trade.cex.io/api/spot/'
-- `apiUrlPublic` _string_ - Use a concrete url for public WS calls. This option overrides `host` value. Default is 'wss://trade.cex.io/api/spot/ws-public/'
-- `apiUrl` _string_ - Use a concrete url for private WS calls. This option overrides `host` value. Default is 'wss://trade.cex.io/api/spot/ws/'
+- `host` _string_ - Can be changed to test your bot on demo environment. Default is 'wss://ws.kraken.com/v2'
+- `apiUrlPublic` _string_ - Use a concrete url for public WS calls. This option overrides `host` value. Default is 'wss://ws.kraken.com/v2'
+- `apiUrl` _string_ - Use a concrete url for private WS calls. This option overrides `host` value. Default is 'wss://ws-auth.kraken.com/v2'
 
 
 ### Call Private actions
@@ -122,7 +122,7 @@ To send request to the server you need to connect and auth first. Everything is 
 If some error was occurred then method rejects with status code and error description.
 
 ```js
-  const { WebsocketClient } = require('@cex-io/cexio-spot-trading')
+  const { WebsocketClient } = require('@kraken/kraken-spot-trading')
   const ws = new WebsocketClient(apiKey, apiSecret, options)
 
   await ws.connect() // connect and auth on the server
@@ -134,10 +134,10 @@ If some error was occurred then method rejects with status code and error descri
 ```
 
 ### Subscribe to updates
-The WebsocketClient allows you to receive updates. The following types of updates are available: `account_update`, `executionReport`, `order_book_increment`, `tradeUpdate`, etc. You can get more details about them in [documentation](https://trade.cex.io/docs#websocket-private-api-calls-account-events).
+The WebsocketClient allows you to receive updates. The following types of updates are available: `account_update`, `executionReport`, `order_book_increment`, `tradeUpdate`, etc. You can get more details about them in [documentation](https://docs.kraken.com/exchange/api-reference/spot-websocket).
 
 ```js
-const { WebsocketClient } = require('@cex-io/cexio-spot-trading')
+const { WebsocketClient } = require('@kraken/kraken-spot-trading')
 const ws = new WebsocketClient(apiKey, apiSecret)
 
 try {
@@ -157,14 +157,14 @@ try {
 
 ## Python signal bot (`signal_bot_v1`)
 
-The repository also includes a separate Python BTC/USDT market monitor and paper-trading simulator in `signal_bot_v1/`. It reads public CEX.IO and Binance market data, optionally makes a read-only CEX.IO account-balance check when credentials are supplied, and maintains a local virtual portfolio. It never places real orders. See [`signal_bot_v1/README.md`](signal_bot_v1/README.md) for setup, configuration, strategy, and output details.
+The repository also includes a separate Python BTC/USDT market monitor and paper-trading simulator in `signal_bot_v1/`. It reads public Kraken and Binance market data, optionally makes a read-only Kraken account-balance check when credentials are supplied, and maintains a local virtual portfolio. It never places real orders. See [`signal_bot_v1/README.md`](signal_bot_v1/README.md) for setup, configuration, strategy, and output details.
 
 ### Python files
 
 - `VERSION.json` — Project version manifest with separate API client, trading strategy, simulation, and real-trading component versions/statuses, plus the derived overall version.
 - `main.py` — Application entry point. Loads configuration, wires both market-data sources, indicators, strategy, simulation, and logging together, processes incoming trades, and checkpoints state on shutdown.
-- `cexio_feed.py` — Connects to CEX.IO's public WebSocket, checks that the configured pair is available, gets an informational ticker, subscribes to public trades, and parses snapshot and live trade messages.
-- `account.py` — Optionally verifies CEX.IO API credentials with the read-only account status endpoint and displays Spot Trading balances; it does not submit orders.
+- `kraken_feed.py` — Connects to Kraken's public V2 WebSocket, subscribes to public trades, and parses snapshot and live trade messages.
+- `kraken_account.py` — Optionally verifies Kraken API credentials with the read-only `/0/private/Balance` endpoint and displays Spot Trading balances; it does not submit orders.
 - `binance_technicals.py` — Fetches public Binance klines, excludes the open candle, calculates RSI/SMA/MACD votes, and supplies the technical score to the strategy.
 - `config.py` — Defines the bot configuration, reads `config.ini`, validates settings, and resolves the state and log paths.
 - `config.ini` — Default markets, indicator and strategy parameters, Binance refresh interval, virtual balance and trade amount, estimated fee, reconnect and heartbeat intervals, and output locations.

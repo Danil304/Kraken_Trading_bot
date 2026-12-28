@@ -8,8 +8,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from account import CEXIOAccountClient
-from cexio_feed import CEXIODataFeed
+from kraken_account import KrakenAccountClient
+from kraken_feed import KrakenDataFeed
 from binance_technicals import BinanceTechnicalFeed
 from config import BotConfig, load_config
 from indicators import Indicators
@@ -24,7 +24,7 @@ from telemetry import SignalLogger
 
 BANNER = """
 ========================================================
-        CEX.IO BTC/USDT SIGNAL BOT - V1
+        KRAKEN BTC/USDT SIGNAL BOT - V1
         SIMULATION MODE - NO REAL TRADING
 ========================================================
 """
@@ -48,12 +48,12 @@ def log_account_balances(
     for account_id, assets in sorted(balances.items()):
         account_name = account_id or "main"
         if not isinstance(assets, dict):
-            raise RuntimeError(f"CEX.IO returned invalid balance data for account {account_name}.")
+            raise RuntimeError(f"Kraken returned invalid balance data for account {account_name}.")
         for asset, amounts in sorted(assets.items()):
             if not isinstance(amounts, dict):
-                raise RuntimeError(f"CEX.IO returned invalid {asset} balance data.")
+                raise RuntimeError(f"Kraken returned invalid {asset} balance data.")
             signal_logger.info(
-                "CEX.IO account balance | %s | %s: %s (on hold: %s)",
+                "Kraken account balance | %s | %s: %s (on hold: %s)",
                 account_name,
                 asset,
                 amounts.get("balance", "unknown"),
@@ -163,21 +163,21 @@ def checkpoint(store: StateStore, history: PriceHistory, simulation: Simulation)
 async def run(config: BotConfig) -> None:
     print(BANNER)
     signal_logger = SignalLogger(config.log_directory)
-    api_key = os.environ.get("CEX_API_KEY", "").strip()
-    api_secret = os.environ.get("CEX_API_SECRET", "").strip()
-    account_client: CEXIOAccountClient | None = None
+    api_key = os.environ.get("KRAKEN_API_KEY", "").strip()
+    api_secret = os.environ.get("KRAKEN_API_SECRET", "").strip()
+    account_client: KrakenAccountClient | None = None
     if bool(api_key) != bool(api_secret):
-        raise ValueError("Set both CEX_API_KEY and CEX_API_SECRET, or leave both unset.")
+        raise ValueError("Set both KRAKEN_API_KEY and KRAKEN_API_SECRET, or leave both unset.")
     if api_key:
-        signal_logger.info("Verifying CEX.IO account access and retrieving read-only balances...")
-        account_client = CEXIOAccountClient(api_key, api_secret)
+        signal_logger.info("Verifying Kraken account access and retrieving read-only balances...")
+        account_client = KrakenAccountClient(api_key, api_secret)
         balances = await asyncio.to_thread(account_client.get_balances)
         log_account_balances(
-            signal_logger, balances, "CEX.IO account verification succeeded. Spot balances:"
+            signal_logger, balances, "Kraken account verification succeeded. Spot balances:"
         )
     else:
         signal_logger.warning(
-            "CEX_API_KEY and CEX_API_SECRET are not set; skipping account verification and running public-data-only simulation."
+            "KRAKEN_API_KEY and KRAKEN_API_SECRET are not set; skipping account verification and running public-data-only simulation."
         )
 
     store = StateStore(config.state_file, config.initial_balance)
@@ -187,7 +187,7 @@ async def run(config: BotConfig) -> None:
     indicator_engine = Indicators(config)
     strategy = Strategy(config)
     stats = Statistics()
-    feed = CEXIODataFeed(config, signal_logger.logger)
+    feed = KrakenDataFeed(config, signal_logger.logger)
     binance_feed = BinanceTechnicalFeed(config, signal_logger.logger)
     binance_task = asyncio.create_task(binance_feed.run())
     session_started = time.monotonic()
@@ -217,7 +217,7 @@ async def run(config: BotConfig) -> None:
                 report_time,
             )
             signal_logger.info(
-                "Runtime %.1f min | accepted live trades %d | CEX.IO price samples %d/%d.",
+                "Runtime %.1f min | accepted live trades %d | Kraken price samples %d/%d.",
                 elapsed_minutes,
                 report_state["live_trade_count"],
                 sample_count,
@@ -251,7 +251,7 @@ async def run(config: BotConfig) -> None:
                 else f"{ticker_price:.8f} ({ticker_age:.0f}s ago)"
             )
             signal_logger.info(
-                "CEX.IO feed diagnostics | socket=%s, connection attempts=%d, %s; "
+                "Kraken feed diagnostics | socket=%s, connection attempts=%d, %s; "
                 "frames=%d; events=[%s].",
                 feed_diagnostics["connection_state"],
                 feed_diagnostics["connection_attempts"],
@@ -261,7 +261,7 @@ async def run(config: BotConfig) -> None:
             )
             last_update_age = feed_diagnostics["last_trade_update_age_seconds"]
             signal_logger.info(
-                "CEX.IO trade diagnostics | live updates received=%d (last %s), "
+                "Kraken trade diagnostics | live updates received=%d (last %s), "
                 "parsed=%d, invalid=%d, other-pair=%d, ignored messages=%d, "
                 "malformed frames=%d; history rows parsed=%d (invalid=%d); "
                 "local duplicates rejected=%d, out-of-order live trades rejected=%d; "
@@ -307,13 +307,13 @@ async def run(config: BotConfig) -> None:
                     last_trade_ms / 1000, tz=timezone.utc
                 ).astimezone().isoformat(timespec="seconds")
                 signal_logger.info(
-                    "Latest CEX.IO trade: %s at %s (%.0f seconds ago).",
+                    "Latest Kraken trade: %s at %s (%.0f seconds ago).",
                     f"{current_price:,.8f}" if current_price is not None else "unavailable",
                     last_trade_time,
                     max(0.0, time.time() - last_trade_ms / 1000),
                 )
             else:
-                signal_logger.info("No accepted CEX.IO trade observed yet.")
+                signal_logger.info("No accepted Kraken trade observed yet.")
 
             if binance_feed.latest is None:
                 signal_logger.warning("Latest Binance technical analysis is unavailable.")
@@ -336,16 +336,16 @@ async def run(config: BotConfig) -> None:
                     log_account_balances(
                         signal_logger,
                         balances,
-                        "Latest read-only CEX.IO account balances (also recorded in session log):",
+                        "Latest read-only Kraken account balances (also recorded in session log):",
                     )
                 except (OSError, RuntimeError, ValueError) as exc:
                     signal_logger.error(
-                        "Could not refresh CEX.IO account balances for status report: %s",
+                        "Could not refresh Kraken account balances for status report: %s",
                         exc,
                     )
             else:
                 signal_logger.info(
-                    "Real CEX.IO balances not available; account credentials are not configured."
+                    "Real Kraken balances not available; account credentials are not configured."
                 )
             signal_logger.info("========================================================")
 
@@ -375,7 +375,7 @@ async def run(config: BotConfig) -> None:
         config.buy_score_threshold,
         config.sell_score_threshold,
     )
-    signal_logger.info("Connecting to the CEX.IO public market-data WebSocket...")
+    signal_logger.info("Connecting to the Kraken public market-data WebSocket...")
     signal_logger.info("Restored %d local price samples, %d closed simulated trades; virtual cash %.2f USDT.",
                         len(history.samples), len(simulation.state["closed_trades"]), simulation.state["balance"])
     if simulation.migrated_initial_balance_delta:
@@ -430,11 +430,11 @@ async def run(config: BotConfig) -> None:
                                    config.rsi_period, values.rsi, config.momentum_period, values.momentum_pct)
             else:
                 signal_logger.info(
-                    "Not enough CEX.IO trade samples for local indicators (%d samples); local strategy score is neutral.",
+                    "Not enough Kraken trade samples for local indicators (%d samples); local strategy score is neutral.",
                     len(history.samples),
                 )
 
-            signal_logger.info("Evaluating combined CEX.IO and Binance strategy score...")
+            signal_logger.info("Evaluating combined Kraken and Binance strategy score...")
             binance_snapshot = binance_feed.latest
             decision = strategy.evaluate(
                 values,
@@ -469,7 +469,7 @@ async def run(config: BotConfig) -> None:
                 signal_logger.info("--------------------------------------------------------")
                 signal_logger.info("*** SIMULATED %s SIGNAL ***", decision.signal)
                 signal_logger.info(
-                    "CEX.IO execution reference price: %s USDT",
+                    "Kraken execution reference price: %s USDT",
                     f"{trade.price:,.8f}",
                 )
                 for reason in decision.reasons:
@@ -553,7 +553,7 @@ async def run(config: BotConfig) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="CEX.IO read-only market signal bot with local trade simulation")
+    parser = argparse.ArgumentParser(description="Kraken read-only market signal bot with local trade simulation")
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.ini"),
                         help="Path to INI configuration (defaults to this folder's config.ini)")
     args = parser.parse_args()
@@ -563,7 +563,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nShutdown requested; local simulation state has been saved.")
     except Exception as exc:
-        logging.getLogger("cex_signal_bot").exception("Fatal startup/runtime error: %s", exc)
+        logging.getLogger("kraken_signal_bot").exception("Fatal startup/runtime error: %s", exc)
         raise SystemExit(1) from exc
 
 
