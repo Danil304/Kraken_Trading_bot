@@ -130,6 +130,33 @@ class SimulationPositionTests(unittest.TestCase):
             [1, 2, 3, 4],
         )
 
+    def test_does_not_open_fourth_position_when_three_are_losing(self) -> None:
+        for _ in range(3):
+            result = self.simulation.execute("BUY", 100.0, self.timestamp)
+            self.assertIsNotNone(result)
+            self.assertTrue(result["ok"])
+
+        self.assertFalse(self.simulation.can_open_position_at(99.0))
+        result = self.simulation.execute("BUY", 99.0, self.timestamp)
+
+        self.assertIsNotNone(result)
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.simulation.position_count, 3)
+
+    def test_fourth_position_requires_all_existing_positions_to_be_positive(self) -> None:
+        for price in (100.0, 102.0, 104.0):
+            result = self.simulation.execute("BUY", price, self.timestamp)
+            self.assertIsNotNone(result)
+            self.assertTrue(result["ok"])
+
+        self.assertFalse(self.simulation.can_open_position_at(103.0))
+        self.assertTrue(self.simulation.can_open_position_at(105.0))
+        result = self.simulation.execute("BUY", 105.0, self.timestamp)
+
+        self.assertIsNotNone(result)
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.simulation.position_count, 4)
+
     def test_exits_only_positions_that_reach_their_own_target(self) -> None:
         self.simulation.execute("BUY", 100.0, self.timestamp)
         self.simulation.execute("BUY", 104.0, self.timestamp)

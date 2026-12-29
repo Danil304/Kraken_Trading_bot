@@ -17,8 +17,8 @@
       "status": "implemented"
     },
     "real_trading_mode": {
-      "version": null,
-      "status": "not_implemented"
+      "version": "1.1.0",
+      "status": "implemented"
     }
   }
 }

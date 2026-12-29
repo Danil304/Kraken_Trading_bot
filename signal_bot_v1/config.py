@@ -18,6 +18,8 @@ class BotConfig:
     sell_score_threshold: float
     initial_balance: float
     position_fraction: float
+    min_position_usdt: float
+    max_position_usdt: float
     fee_rate: float
     take_profit_pct: float
     stop_loss_pct: float
@@ -30,6 +32,7 @@ class BotConfig:
     binance_interval: str
     binance_refresh_seconds: float
     state_file: Path
+    live_state_file: Path
     log_directory: Path
 
 
@@ -49,6 +52,12 @@ def load_config(path: Path) -> BotConfig:
     sell_score_threshold = parser.getfloat("strategy", "sell_score_threshold", fallback=0.25)
     initial_balance = parser.getfloat("simulation", "initial_balance")
     position_fraction = parser.getfloat("simulation", "position_fraction", fallback=0.25)
+    min_position_usdt = parser.getfloat(
+        "real_trading", "min_position_usdt", fallback=10.0
+    )
+    max_position_usdt = parser.getfloat(
+        "real_trading", "max_position_usdt", fallback=100.0
+    )
     fee_rate = parser.getfloat("simulation", "fee_rate")
     take_profit_pct = parser.getfloat("simulation", "take_profit_pct")
     stop_loss_pct = parser.getfloat("simulation", "stop_loss_pct")
@@ -103,7 +112,15 @@ def load_config(path: Path) -> BotConfig:
 
     root = path.resolve().parent
     state_file = root / parser.get("application", "state_file")
+    live_state_file = root / parser.get(
+        "application", "live_state_file", fallback="data/live_trading_state.json"
+    )
     log_directory = root / parser.get("application", "log_directory")
+    if min_position_usdt <= 0 or max_position_usdt < min_position_usdt:
+        raise ValueError(
+            "real_trading.max_position_usdt must be at least "
+            "real_trading.min_position_usdt, and both must be positive"
+        )
     return BotConfig(
         pair=pair,
         short_ma=short_ma,
@@ -116,6 +133,8 @@ def load_config(path: Path) -> BotConfig:
         sell_score_threshold=sell_score_threshold,
         initial_balance=initial_balance,
         position_fraction=position_fraction,
+        min_position_usdt=min_position_usdt,
+        max_position_usdt=max_position_usdt,
         fee_rate=fee_rate,
         take_profit_pct=take_profit_pct,
         stop_loss_pct=stop_loss_pct,
@@ -128,5 +147,6 @@ def load_config(path: Path) -> BotConfig:
         binance_interval=binance_interval,
         binance_refresh_seconds=binance_refresh_seconds,
         state_file=state_file,
+        live_state_file=live_state_file,
         log_directory=log_directory,
     )

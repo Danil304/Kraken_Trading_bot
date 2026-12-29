@@ -4,17 +4,21 @@ import argparse
 import asyncio
 import logging
 import os
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import AsyncIterator
 
 from kraken_account import KrakenAccountClient
 from kraken_feed import KrakenDataFeed
 from binance_technicals import BinanceTechnicalFeed
 from config import BotConfig, load_config
 from indicators import Indicators
-from models import StrategyDecision
+from live_trading import LiveTrading
+from models import MarketTrade, StrategyDecision
 from price_history import PriceHistory
+from position_dashboard import PositionDashboard, build_dashboard_snapshot
 from simulation import Simulation
 from state import StateStore
 from statistics import Statistics
@@ -47,18 +51,52 @@ def log_account_balances(
         return
     for account_id, assets in sorted(balances.items()):
         account_name = account_id or "main"
-        if not isinstance(assets, dict):
-            raise RuntimeError(f"Kraken returned invalid balance data for account {account_name}.")
-        for asset, amounts in sorted(assets.items()):
-            if not isinstance(amounts, dict):
-                raise RuntimeError(f"Kraken returned invalid {asset} balance data.")
-            signal_logger.info(
-                "Kraken account balance | %s | %s: %s (on hold: %s)",
-                account_name,
-                asset,
-                amounts.get("balance", "unknown"),
-                amounts.get("balanceOnHold", "unknown"),
-            )
+        if isinstance(assets, dict):
+            if all(isinstance(value, str) for value in assets.values()):
+                balance = assets.get("balance", "unknown")
+                available = (
+                    float(assets.get("balance", "0"))
+                    + float(assets.get("credit", "0"))
+                    - float(assets.get("credit_used", "0"))
+                    - float(assets.get("hold_trade", "0"))
+                )
+                signal_logger.info(
+                    "Kraken account balance | main | %s: %s (available: %.8f)",
+                    account_name,
+                    balance,
+                    available,
+                )
+                continue
+            for asset, amounts in sorted(assets.items()):
+                if not isinstance(amounts, dict):
+                    raise RuntimeError(f"Kraken returned invalid {asset} balance data.")
+                signal_logger.info(
+                    "Kraken account balance | %s | %s: %s (on hold: %s)",
+                    account_name,
+                    asset,
+                    amounts.get("balance", "unknown"),
+                    amounts.get("balanceOnHold", "unknown"),
+                )
+        elif isinstance(assets, str):
+            signal_logger.info("Kraken account balance | %s | %s: %s", account_name, account_id, assets)
+        else:
+            raise RuntimeError(f"Kraken returned invalid balance data for {account_name}.")
+
+
+def confirm_live_trading() -> None:
+    if not sys.stdin.isatty():
+        raise RuntimeError("Real trading requires an interactive terminal for live confirmation.")
+    print(
+        "\nREAL TRADING SELECTED: market orders can spend or sell real Kraken funds.\n"
+        "Only use API keys with Query Funds, Query Open/Closed Orders, and Create/Modify Orders;\n"
+        "do not enable withdrawal permissions. Type REAL to continue."
+    )
+    try:
+        confirmation = input("Type REAL to enable real orders: ").strip()
+    except EOFError as exc:
+        raise RuntimeError("Live trading was not confirmed; no orders were submitted.") from exc
+    if confirmation != "REAL":
+        raise RuntimeError("Live trading was not confirmed; no orders were submitted.")
 
 
 def log_simulated_wallet(
@@ -147,7 +185,19 @@ def print_statistics(stats: Statistics, simulation: Simulation, price: float | N
     print("========================================================\n")
 
 
-def checkpoint(store: StateStore, history: PriceHistory, simulation: Simulation) -> None:
+def checkpoint(
+    store: StateStore | None,
+    history: PriceHistory,
+    simulation: Simulation,
+    live_trading: LiveTrading | None = None,
+) -> None:
+    if live_trading is not None:
+        live_trading.state["samples"] = history.export_samples()
+        live_trading.state["trade_ids"] = history.export_trade_ids()
+        live_trading.save()
+        return
+    if store is None:
+        raise RuntimeError("Simulation state store is unavailable.")
     store.data.update({
         "balance": float(simulation.state["balance"]),
         "positions": simulation.positions,
@@ -160,15 +210,71 @@ def checkpoint(store: StateStore, history: PriceHistory, simulation: Simulation)
     store.save()
 
 
-async def run(config: BotConfig) -> None:
-    print(BANNER)
+async def stream_until_dashboard_closes(
+    feed: KrakenDataFeed, stop_event: asyncio.Event
+) -> AsyncIterator[MarketTrade]:
+    stream = feed.stream()
+    iterator = stream.__aiter__()
+    next_trade: asyncio.Task[MarketTrade] | None = None
+    try:
+        while not stop_event.is_set():
+            next_trade = asyncio.create_task(iterator.__anext__())
+            stopped = asyncio.create_task(stop_event.wait())
+            done, _ = await asyncio.wait(
+                (next_trade, stopped), return_when=asyncio.FIRST_COMPLETED
+            )
+            if stopped in done:
+                next_trade.cancel()
+                await asyncio.gather(next_trade, return_exceptions=True)
+                next_trade = None
+                return
+            stopped.cancel()
+            await asyncio.gather(stopped, return_exceptions=True)
+            try:
+                yield next_trade.result()
+            except StopAsyncIteration:
+                return
+            next_trade = None
+    finally:
+        if next_trade is not None and not next_trade.done():
+            next_trade.cancel()
+            await asyncio.gather(next_trade, return_exceptions=True)
+        await stream.aclose()
+
+
+async def run(config: BotConfig, mode: str = "simulation") -> None:
+    if mode not in {"simulation", "real"}:
+        raise ValueError(f"Unsupported run mode: {mode}")
+    if mode == "real":
+        confirm_live_trading()
+    print(
+        BANNER.replace(
+            "SIMULATION MODE - NO REAL TRADING",
+            "REAL TRADING - LIVE ORDERS" if mode == "real" else "SIMULATION MODE - NO REAL TRADING",
+        )
+    )
     signal_logger = SignalLogger(config.log_directory)
     api_key = os.environ.get("KRAKEN_API_KEY", "").strip()
     api_secret = os.environ.get("KRAKEN_API_SECRET", "").strip()
     account_client: KrakenAccountClient | None = None
-    if bool(api_key) != bool(api_secret):
+    live_trading: LiveTrading | None = None
+    if mode == "real":
+        if not api_key or not api_secret:
+            raise ValueError(
+                "Real trading requires both KRAKEN_API_KEY and KRAKEN_API_SECRET."
+            )
+        account_client = KrakenAccountClient(api_key, api_secret)
+        balances = await asyncio.to_thread(account_client.get_extended_balances)
+        live_trading = LiveTrading(config, account_client, config.live_state_file)
+        live_trading.balances = balances
+        log_account_balances(
+            signal_logger,
+            balances,
+            "Read-only Kraken balances verified before enabling live orders:",
+        )
+    elif bool(api_key) != bool(api_secret):
         raise ValueError("Set both KRAKEN_API_KEY and KRAKEN_API_SECRET, or leave both unset.")
-    if api_key:
+    elif api_key:
         signal_logger.info("Verifying Kraken account access and retrieving read-only balances...")
         account_client = KrakenAccountClient(api_key, api_secret)
         balances = await asyncio.to_thread(account_client.get_balances)
@@ -177,25 +283,70 @@ async def run(config: BotConfig) -> None:
         )
     else:
         signal_logger.warning(
-            "KRAKEN_API_KEY and KRAKEN_API_SECRET are not set; skipping account verification and running public-data-only simulation."
+            "KRAKEN_API_KEY and KRAKEN_API_SECRET are not set; skipping account verification and running public-data-only market data."
         )
 
-    store = StateStore(config.state_file, config.initial_balance)
-    history = PriceHistory(config.history_limit, store.data.get("samples", []), store.data.get("trade_ids", []))
-    store.data.setdefault("initial_balance", config.initial_balance)
-    simulation = Simulation(config, store.data)
+    if live_trading is None:
+        store: StateStore | None = StateStore(config.state_file, config.initial_balance)
+        store.data.setdefault("initial_balance", config.initial_balance)
+        simulation_state = store.data
+        history_data = store.data
+    else:
+        store = None
+        simulation_state = {
+            "initial_balance": config.initial_balance,
+            "balance": config.initial_balance,
+            "positions": [],
+            "closed_trades": [],
+        }
+        history_data = live_trading.state
+    history = PriceHistory(
+        config.history_limit,
+        history_data.get("samples", []),
+        history_data.get("trade_ids", []),
+    )
+    simulation = Simulation(config, simulation_state)
     indicator_engine = Indicators(config)
     strategy = Strategy(config)
     stats = Statistics()
     feed = KrakenDataFeed(config, signal_logger.logger)
     binance_feed = BinanceTechnicalFeed(config, signal_logger.logger)
-    binance_task = asyncio.create_task(binance_feed.run())
     session_started = time.monotonic()
     report_state: dict[str, object] = {
         "latest_price": history.prices[-1] if history.samples else None,
         "latest_trade_time": history.last_timestamp_ms,
         "live_trade_count": 0,
+        "last_signal": "HOLD",
     }
+    stop_event = asyncio.Event()
+    dashboard: PositionDashboard | None = None
+
+    def publish_dashboard() -> None:
+        if dashboard is None:
+            return
+        current_price = report_state["latest_price"]
+        if not isinstance(current_price, (int, float)):
+            current_price = None
+        trade_time = report_state["latest_trade_time"]
+        dashboard_state = (
+            live_trading.state if live_trading is not None else simulation.state
+        )
+        dashboard.publish(
+            build_dashboard_snapshot(
+                config=config,
+                mode=mode,
+                state=dashboard_state,
+                current_price=current_price,
+                price_timestamp_ms=trade_time if isinstance(trade_time, int) else None,
+                connection=feed.connection_state,
+                balances=live_trading.balances if live_trading is not None else None,
+                last_signal=str(report_state["last_signal"]),
+                pending_order=(
+                    live_trading.has_pending_order
+                    if live_trading is not None else False
+                ),
+            )
+        )
 
     async def periodic_status_report() -> None:
         while True:
@@ -328,9 +479,16 @@ async def run(config: BotConfig) -> None:
                     ).astimezone().isoformat(timespec="seconds"),
                 )
 
-            log_simulated_wallet(signal_logger, stats, simulation, current_price)
+            if live_trading is not None:
+                try:
+                    live_trading.refresh_balances()
+                    signal_logger.info("%s", live_trading.summary(current_price))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    signal_logger.error("Could not refresh real wallet status: %s", exc)
+            else:
+                log_simulated_wallet(signal_logger, stats, simulation, current_price)
 
-            if account_client is not None:
+            if account_client is not None and live_trading is None:
                 try:
                     balances = await asyncio.to_thread(account_client.get_balances)
                     log_account_balances(
@@ -343,28 +501,54 @@ async def run(config: BotConfig) -> None:
                         "Could not refresh Kraken account balances for status report: %s",
                         exc,
                     )
-            else:
+            elif live_trading is None:
                 signal_logger.info(
                     "Real Kraken balances not available; account credentials are not configured."
                 )
             signal_logger.info("========================================================")
+            publish_dashboard()
 
+    async def refresh_dashboard_status() -> None:
+        while not stop_event.is_set():
+            publish_dashboard()
+            await asyncio.sleep(1)
+
+    dashboard = PositionDashboard(on_close=stop_event.set)
+    dashboard.start()
+    publish_dashboard()
+    dashboard_task = asyncio.create_task(dashboard.run(stop_event))
+    dashboard_status_task = asyncio.create_task(refresh_dashboard_status())
+    binance_task = asyncio.create_task(binance_feed.run())
     status_task = asyncio.create_task(periodic_status_report())
 
-    signal_logger.info("Starting application in SIMULATION MODE; signals affect only the local virtual portfolio.")
-    signal_logger.info("This run's complete log is being written to %s.", signal_logger.session_log_path)
     signal_logger.info(
-        "Virtual settings: starting balance %.2f USDT, allocation %.0f%% of current "
-        "wallet equity per position (including estimated entry fee), up to %d "
-        "independent positions, estimated fee %.2f%% per side, take-profit target "
-        "+%.2f%% and stop-loss -%.2f%% net after estimated fees.",
-        config.initial_balance,
-        config.position_fraction * 100,
-        config.max_open_positions,
-        config.fee_rate * 100,
-        config.take_profit_pct,
-        config.stop_loss_pct,
+        "Starting application in %s MODE.",
+        "REAL TRADING" if live_trading is not None else "SIMULATION",
     )
+    signal_logger.info("This run's complete log is being written to %s.", signal_logger.session_log_path)
+    if live_trading is None:
+        signal_logger.info(
+            "Virtual settings: starting balance %.2f USDT, allocation %.0f%% of current "
+            "wallet equity per position (including estimated entry fee), up to %d "
+            "independent positions, estimated fee %.2f%% per side, take-profit target "
+            "+%.2f%% and stop-loss -%.2f%% net after estimated fees.",
+            config.initial_balance,
+            config.position_fraction * 100,
+            config.max_open_positions,
+            config.fee_rate * 100,
+            config.take_profit_pct,
+            config.stop_loss_pct,
+        )
+    else:
+        signal_logger.info(
+            "Real order limits: %.2f-%.2f USDT per position, up to %d tracked positions; "
+            "target sizing uses %.0f%% of available quote balance (estimated fee %.2f%%).",
+            config.min_position_usdt,
+            config.max_position_usdt,
+            config.max_open_positions,
+            config.position_fraction * 100,
+            config.fee_rate * 100,
+        )
     signal_logger.info("Configuration loaded: market=%s, SMA=%d/%d, RSI=%d, momentum=%d samples.",
                         config.pair, config.short_ma, config.long_ma, config.rsi_period, config.momentum_period)
     signal_logger.info(
@@ -376,15 +560,27 @@ async def run(config: BotConfig) -> None:
         config.sell_score_threshold,
     )
     signal_logger.info("Connecting to the Kraken public market-data WebSocket...")
-    signal_logger.info("Restored %d local price samples, %d closed simulated trades; virtual cash %.2f USDT.",
-                        len(history.samples), len(simulation.state["closed_trades"]), simulation.state["balance"])
-    if simulation.migrated_initial_balance_delta:
+    if live_trading is None:
+        signal_logger.info("Restored %d local price samples, %d closed simulated trades; virtual cash %.2f USDT.",
+                           len(history.samples), len(simulation.state["closed_trades"]), simulation.state["balance"])
+    else:
+        signal_logger.info(
+            "Restored %d local price samples and %d tracked real positions; %s.",
+            len(history.samples),
+            live_trading.position_count,
+            live_trading.summary(last_price),
+        )
+        if live_trading.has_pending_order:
+            signal_logger.warning(
+                "A prior Kraken order is still pending; the bot will reconcile it before submitting another."
+            )
+    if simulation.migrated_initial_balance_delta and live_trading is None:
         signal_logger.info(
             "Migrated saved virtual starting balance by +%.2f USDT; the same amount "
             "was added to virtual cash, preserving prior profit/loss.",
             simulation.migrated_initial_balance_delta,
         )
-    if simulation.has_position:
+    if simulation.has_position and live_trading is None:
         signal_logger.info(
             "Restored %d independent simulated positions: %s.",
             simulation.position_count,
@@ -402,7 +598,7 @@ async def run(config: BotConfig) -> None:
     last_checkpoint = time.monotonic()
     last_price: float | None = history.prices[-1] if history.samples else None
     try:
-        async for trade in feed.stream():
+        async for trade in stream_until_dashboard_closes(feed, stop_event):
             if not history.add(trade):
                 continue
             last_price = trade.price
@@ -410,9 +606,23 @@ async def run(config: BotConfig) -> None:
             report_state["latest_trade_time"] = trade.timestamp_ms
 
             if trade.is_snapshot:
+                publish_dashboard()
                 if len(history.samples) == 1 or len(history.samples) % 50 == 0:
                     signal_logger.info("Loaded public trade-history sample; local price samples: %d.", len(history.samples))
                 continue
+
+            if live_trading is not None and live_trading.has_pending_order:
+                try:
+                    reconciliation = await asyncio.to_thread(
+                        live_trading.poll_pending_order
+                    )
+                    if reconciliation:
+                        signal_logger.info("%s", reconciliation)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    signal_logger.error(
+                        "Could not reconcile the pending Kraken order; no new live order will be submitted: %s",
+                        exc,
+                    )
 
             report_state["live_trade_count"] = int(report_state["live_trade_count"]) + 1
             timestamp = datetime.fromtimestamp(trade.timestamp_ms / 1000, tz=timezone.utc)
@@ -438,9 +648,11 @@ async def run(config: BotConfig) -> None:
             binance_snapshot = binance_feed.latest
             decision = strategy.evaluate(
                 values,
-                simulation.has_position,
+                live_trading.has_position if live_trading is not None else simulation.has_position,
                 binance_snapshot,
-                simulation.can_open_position,
+                live_trading.can_open_position_at(trade.price)
+                if live_trading is not None
+                else simulation.can_open_position_at(trade.price),
             )
             if decision.signal == "BUY":
                 if binance_snapshot is None:
@@ -448,8 +660,14 @@ async def run(config: BotConfig) -> None:
                         "HOLD",
                         (*decision.reasons, "BUY skipped: no completed Binance candle is available."),
                     )
-                elif not simulation.entry_allowed_on_candle(
+                elif not (
+                    live_trading.entry_allowed_on_candle(
+                        binance_snapshot.candle_close_time_ms
+                    )
+                    if live_trading is not None
+                    else simulation.entry_allowed_on_candle(
                     binance_snapshot.candle_close_time_ms
+                    )
                 ):
                     decision = StrategyDecision(
                         "HOLD",
@@ -459,15 +677,24 @@ async def run(config: BotConfig) -> None:
                             f"Binance candle ({binance_snapshot.candle_close_time_ms}).",
                         ),
                     )
-            decision = simulation.apply_exit_policy(decision, trade.price)
+            decision = (
+                live_trading.apply_exit_policy(decision, trade.price)
+                if live_trading is not None
+                else simulation.apply_exit_policy(decision, trade.price)
+            )
             signal_logger.info("Combined decision: %s", decision.signal)
+            report_state["last_signal"] = decision.signal
             for reason in decision.reasons:
                 signal_logger.info("Reason: %s", reason)
 
             pnl: float | None = None
             if decision.signal in ("BUY", "SELL"):
                 signal_logger.info("--------------------------------------------------------")
-                signal_logger.info("*** SIMULATED %s SIGNAL ***", decision.signal)
+                signal_logger.info(
+                    "*** %s %s SIGNAL ***",
+                    "REAL" if live_trading is not None else "SIMULATED",
+                    decision.signal,
+                )
                 signal_logger.info(
                     "Kraken execution reference price: %s USDT",
                     f"{trade.price:,.8f}",
@@ -475,7 +702,35 @@ async def run(config: BotConfig) -> None:
                 for reason in decision.reasons:
                     signal_logger.info("- %s", reason)
                 signal_logger.info("--------------------------------------------------------")
-                result = simulation.execute(decision.signal, trade.price, timestamp)
+                if live_trading is not None:
+                    try:
+                        order_id = await asyncio.to_thread(
+                            live_trading.execute,
+                            decision.signal,
+                            trade.price,
+                            timestamp,
+                            binance_snapshot.candle_close_time_ms
+                            if binance_snapshot is not None
+                            else None,
+                        )
+                        if order_id:
+                            signal_logger.info(
+                                "REAL %s market order submitted to Kraken (order ID %s); "
+                                "waiting for confirmed fills.",
+                                decision.signal,
+                                order_id,
+                            )
+                            reconciliation = await asyncio.to_thread(
+                                live_trading.poll_pending_order
+                            )
+                            if reconciliation:
+                                signal_logger.info("%s", reconciliation)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        signal_logger.error("Could not submit/reconcile live order: %s", exc)
+                    checkpoint(store, history, simulation, live_trading)
+                    result = None
+                else:
+                    result = simulation.execute(decision.signal, trade.price, timestamp)
                 if result and not result["ok"]:
                     signal_logger.error("Simulation could not apply %s signal: %s", decision.signal, result["message"])
                 elif result and result["side"] == "BUY":
@@ -520,15 +775,25 @@ async def run(config: BotConfig) -> None:
                         "Combined simulated net P/L for this exit: %+.8f USDT", pnl
                     )
                     print_statistics(stats, simulation, trade.price)
-                checkpoint(store, history, simulation)
+                if live_trading is None:
+                    checkpoint(store, history, simulation, live_trading)
+            positions = (
+                live_trading.position_count if live_trading is not None
+                else simulation.position_count
+            )
+            has_position = (
+                live_trading.has_position if live_trading is not None
+                else simulation.has_position
+            )
             signal_logger.signal(timestamp, trade.price, decision.signal,
                                  " ".join(decision.reasons),
-                                 f"LONG {simulation.position_count}/{config.max_open_positions}"
-                                 if simulation.has_position else "NONE",
+                                 f"LONG {positions}/{config.max_open_positions}"
+                                 if has_position else "NONE",
                                  pnl)
+            publish_dashboard()
 
             if time.monotonic() - last_checkpoint >= 30:
-                checkpoint(store, history, simulation)
+                checkpoint(store, history, simulation, live_trading)
                 last_checkpoint = time.monotonic()
     finally:
         status_task.cancel()
@@ -542,24 +807,49 @@ async def run(config: BotConfig) -> None:
         except asyncio.CancelledError:
             pass
         finally:
-            checkpoint(store, history, simulation)
-            print_statistics(stats, simulation, last_price)
-            log_simulated_wallet(
-                signal_logger, stats, simulation, last_price, "FINAL SIMULATED wallet"
-            )
+            checkpoint(store, history, simulation, live_trading)
+            if live_trading is None:
+                print_statistics(stats, simulation, last_price)
+                log_simulated_wallet(
+                    signal_logger, stats, simulation, last_price, "FINAL SIMULATED wallet"
+                )
+            else:
+                live_trading.save()
+                print(f"\n{live_trading.summary(last_price)}")
+                signal_logger.info("%s", live_trading.summary(last_price))
+            if dashboard is not None:
+                dashboard.close()
+            dashboard_status_task.cancel()
+            try:
+                await dashboard_status_task
+            except asyncio.CancelledError:
+                pass
+            dashboard_task.cancel()
+            try:
+                await dashboard_task
+            except asyncio.CancelledError:
+                pass
             for handler in list(signal_logger.logger.handlers):
                 handler.close()
                 signal_logger.logger.removeHandler(handler)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Kraken read-only market signal bot with local trade simulation")
+    parser = argparse.ArgumentParser(
+        description="Kraken market signal bot with simulation and optional live trading"
+    )
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.ini"),
                         help="Path to INI configuration (defaults to this folder's config.ini)")
+    parser.add_argument(
+        "--mode",
+        choices=("simulation", "real"),
+        default="simulation",
+        help="simulation (default) or real Kraken Spot market orders",
+    )
     args = parser.parse_args()
     try:
         config = load_config(args.config)
-        asyncio.run(run(config))
+        asyncio.run(run(config, args.mode))
     except KeyboardInterrupt:
         print("\nShutdown requested; local simulation state has been saved.")
     except Exception as exc:

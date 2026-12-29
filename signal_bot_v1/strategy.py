@@ -59,7 +59,7 @@ class Strategy:
         if not can_open_position:
             return StrategyDecision(
                 "HOLD",
-                (*reasons, f"Maximum open simulated positions reached ({self.config.max_open_positions})."),
+                (*reasons, "A new position is blocked by the open-position or losing-position limit."),
             )
         return StrategyDecision("HOLD", reasons)
 

@@ -10,6 +10,8 @@ from models import StrategyDecision
 class Simulation:
     """Virtual portfolio only. This class has no exchange client or network methods."""
 
+    MAX_OPEN_LOSING_POSITIONS = 3
+
     def __init__(self, config: BotConfig, state: dict[str, Any]) -> None:
         self.config = config
         state.setdefault("initial_balance", config.initial_balance)
@@ -67,6 +69,19 @@ class Simulation:
     def can_open_position(self) -> bool:
         return self.position_count < self.config.max_open_positions
 
+    def can_open_position_at(self, price: float) -> bool:
+        if not self.can_open_position:
+            return False
+
+        returns = [
+            self.net_return_pct(price, position) for position in self.positions
+        ]
+        if sum(return_pct < 0 for return_pct in returns) >= self.MAX_OPEN_LOSING_POSITIONS:
+            return False
+        if self.position_count >= self.MAX_OPEN_LOSING_POSITIONS:
+            return all(return_pct > 0 for return_pct in returns)
+        return True
+
     def entry_allowed_on_candle(self, candle_close_time_ms: int) -> bool:
         return self.state.get("last_entry_candle_time_ms") != candle_close_time_ms
 
@@ -81,10 +96,13 @@ class Simulation:
     ) -> dict[str, Any] | None:
         stamp = timestamp.astimezone(timezone.utc).isoformat()
         if signal == "BUY":
-            if not self.can_open_position:
+            if not self.can_open_position_at(price):
                 return {
                     "ok": False,
-                    "message": f"Maximum of {self.config.max_open_positions} open simulated positions reached.",
+                    "message": (
+                        "A new simulated position is blocked by the open-position "
+                        "or losing-position limit."
+                    ),
                 }
             available_balance = float(self.state["balance"])
             target_notional = self.current_equity(price) * self.config.position_fraction

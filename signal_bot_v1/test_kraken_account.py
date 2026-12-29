@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import json
 import unittest
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode
 from unittest.mock import patch
 
 from kraken_account import KrakenAccountClient
@@ -58,6 +58,43 @@ class KrakenAccountClientTests(unittest.TestCase):
     def test_rejects_non_base64_secret(self) -> None:
         with self.assertRaisesRegex(ValueError, "base64-encoded"):
             KrakenAccountClient("test-key", "not-a-valid-secret")
+
+    def test_market_buy_uses_quote_notional_and_returns_order_id(self) -> None:
+        client = KrakenAccountClient(
+            "test-key", base64.b64encode(b"secret").decode("ascii")
+        )
+        with patch("kraken_account.urlopen") as mocked_urlopen:
+            mocked_urlopen.return_value.__enter__.return_value.read.return_value = (
+                b'{"error":[],"result":{"txid":["order-1"]}}'
+            )
+
+            txid = client.add_market_order(
+                "XBTUSDT", "buy", 25.0, 123, volume_in_quote=True
+            )
+
+        request = mocked_urlopen.call_args.args[0]
+        self.assertEqual(txid, "order-1")
+        self.assertTrue(request.full_url.endswith("/AddOrder"))
+        parameters = parse_qs(request.data.decode("ascii"))
+        self.assertEqual(parameters["pair"], ["XBTUSDT"])
+        self.assertEqual(parameters["volume"], ["25.00000000"])
+        self.assertEqual(parameters["oflags"], ["viqc"])
+        self.assertEqual(parameters["userref"], ["123"])
+
+    def test_reads_extended_available_balances(self) -> None:
+        client = KrakenAccountClient(
+            "test-key", base64.b64encode(b"secret").decode("ascii")
+        )
+        with patch("kraken_account.urlopen") as mocked_urlopen:
+            mocked_urlopen.return_value.__enter__.return_value.read.return_value = (
+                b'{"error":[],"result":{"USDT":{"balance":"50","credit":"0",'
+                b'"credit_used":"0","hold_trade":"5"}}}'
+            )
+
+            balances = client.get_extended_balances()
+
+        self.assertEqual(balances["USDT"]["balance"], "50")
+        self.assertEqual(balances["USDT"]["hold_trade"], "5")
 
 
 if __name__ == "__main__":
